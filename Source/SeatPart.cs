@@ -98,6 +98,7 @@ namespace EjectionSeats
         {
             foreach (var c in off) if (c != null) c.enabled = true;
             off.Clear();
+            EjectionSequence.SeatsChanged();
             Destroy(this);
         }
 
@@ -142,13 +143,31 @@ namespace EjectionSeats
         Rigidbody standIn;
         Vessel vessel;
         uint flightId;
-        List<Collider> ignore;
         float age, separatedAt;
         public const float NoCollideTime = 2f;   // seconds after separation the spent seat collides with nothing
 
         public static bool IsPending(uint id) { return pending.Contains(id); }
 
-        public static void Begin(GameObject seat, Rigidbody standIn, KerbalEVA eva, string variantId, float fuelLeft, List<Collider> ignore)
+        // Making a vessel is slow, so seats that separate together become parts one after another
+        static int nextFrame;
+
+        class Waiting : MonoBehaviour
+        {
+            public int frame; public Action begin;
+            void Update() { if (Time.frameCount < frame) return; begin(); Destroy(this); }
+        }
+
+        public static void Queue(GameObject seat, Rigidbody standIn, KerbalEVA eva, string variantId, float fuelLeft)
+        {
+            int f = nextFrame > Time.frameCount + 600 ? Time.frameCount : Mathf.Max(Time.frameCount, nextFrame);
+            nextFrame = f + 3;
+            if (f == Time.frameCount) { Begin(seat, standIn, eva, variantId, fuelLeft); return; }
+            var w = seat.AddComponent<Waiting>();
+            w.frame = f;
+            w.begin = () => Begin(seat, standIn, eva, variantId, fuelLeft);
+        }
+
+        static void Begin(GameObject seat, Rigidbody standIn, KerbalEVA eva, string variantId, float fuelLeft)
         {
             var S = EjectionSettings.Get();
             if (!S.seatAsPart || seat == null || standIn == null || eva == null || eva.vessel == null || eva.part == null) return;
@@ -202,7 +221,6 @@ namespace EjectionSeats
                 h.standIn = standIn;
                 h.vessel = pv.vesselRef;
                 h.flightId = id;
-                h.ignore = ignore ?? new List<Collider>();
                 h.separatedAt = Time.time;
                 Log.Dbg("seat part spawned: " + name + " fuel " + fuelLeft.ToString("F2"));
             }

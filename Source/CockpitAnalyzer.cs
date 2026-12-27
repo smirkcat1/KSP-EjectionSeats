@@ -50,6 +50,40 @@ namespace EjectionSeats
         public Vector3 vehicleUp, vehicleFwd;
         public List<HullCutter.Column> columns = new List<HullCutter.Column>();
 
+        // Everything above is in world space at the moment of analysis. A craft at 200 m/s is metres away by the next
+        // frame, so any plan used later than that has to be pinned to the cockpit first and refreshed before use.
+        readonly List<HullCutter.Column> lCols = new List<HullCutter.Column>();
+        Vector3 lUp, lFwd;
+
+        public void Capture(Transform pt)
+        {
+            foreach (var s in seats) s.Capture(pt);
+            lUp = pt.InverseTransformDirection(vehicleUp);
+            lFwd = pt.InverseTransformDirection(vehicleFwd);
+            lCols.Clear();
+            foreach (var c in columns)
+            {
+                var l = c;
+                l.origin = pt.InverseTransformPoint(c.origin);
+                l.dir = pt.InverseTransformDirection(c.dir);
+                lCols.Add(l);
+            }
+        }
+
+        public void Refresh(Transform pt)
+        {
+            foreach (var s in seats) s.Refresh(pt);
+            vehicleUp = pt.TransformDirection(lUp);
+            vehicleFwd = pt.TransformDirection(lFwd);
+            for (int i = 0; i < lCols.Count; i++)
+            {
+                var w = lCols[i];
+                w.origin = pt.TransformPoint(lCols[i].origin);
+                w.dir = pt.TransformDirection(lCols[i].dir).normalized;
+                columns[i] = w;
+            }
+        }
+
         public string Summary()
         {
             var obs = new HashSet<string>();
@@ -76,6 +110,9 @@ namespace EjectionSeats
 
             plan.seats = GetSeats(part, plan, lb, s);
             HashSet<Part> ship = ShipParts(part);
+            // A cabin has seats along both walls: cutting the curve of the wall too would open it from side to side, and
+            // from beside it you would look straight through instead of at the interior. So there only the roof goes.
+            float facing = part.FindModuleImplementing<ModuleCommand>() == null ? Mathf.Max(s.cutMinFacing, s.cabinMinFacing) : s.cutMinFacing;
 
             foreach (var seat in plan.seats)
             {
@@ -115,7 +152,7 @@ namespace EjectionSeats
                     dir = seat.ejectDir,
                     radius = s.hatchRadius,
                     start = s.hatchStartHeight,
-                    minFacing = s.cutMinFacing
+                    minFacing = facing
                 });
             }
 
@@ -438,6 +475,17 @@ namespace EjectionSeats
             }
         }
 
+        struct Piece { public Vx a, b, c; public int depth; public Piece(Vx a, Vx b, Vx c, int d) { this.a = a; this.b = b; this.c = c; depth = d; } }
+
+        // Work space kept between cuts: a cockpit has hundreds of props, and fresh memory for each one makes KSP stop
+        // to collect garbage in the very frame of the ejection.
+        static readonly Stack<Piece> stack = new Stack<Piece>();
+        static readonly List<Vx> outV = new List<Vx>(), debV = new List<Vx>();
+        static readonly List<Vector3> bp = new List<Vector3>(), bn = new List<Vector3>();
+        static readonly List<Vector4> bt = new List<Vector4>();
+        static readonly List<Vector2> bu = new List<Vector2>(), bu2 = new List<Vector2>();
+        static readonly List<Color> bc = new List<Color>();
+
         static bool InColumn(List<Column> cols, Vector3 w)
         {
             foreach (var c in cols)
@@ -463,6 +511,29 @@ namespace EjectionSeats
             return false;
         }
 
+        static bool Holds(Column c, Vector3 w)
+        {
+            Vector3 d = w - c.origin;
+            float s = Vector3.Dot(d, c.dir);
+            return s >= c.start && s <= c.start + 30f && (d - c.dir * s).sqrMagnitude < c.radius * c.radius;
+        }
+
+        /// <summary>
+        /// True if the whole triangle is certain to be cut: all corners in one column (which is convex) and every
+        /// corner's normal facing along it the same way.
+        /// </summary>
+        static bool AllInside(List<Column> cols, Vector3 a, Vector3 b, Vector3 c, Vector3 na, Vector3 nb, Vector3 nc)
+        {
+            foreach (var col in cols)
+            {
+                if (!Holds(col, a) || !Holds(col, b) || !Holds(col, c)) continue;
+                float fa = Vector3.Dot(na, col.dir), fb = Vector3.Dot(nb, col.dir), fc = Vector3.Dot(nc, col.dir);
+                float f = col.minFacing;
+                if ((fa >= f && fb >= f && fc >= f) || (fa <= -f && fb <= -f && fc <= -f)) return true;
+            }
+            return false;
+        }
+
         public static Bounds TransformBounds(Matrix4x4 m, Bounds b)
         {
             Bounds r = new Bounds(m.MultiplyPoint3x4(b.center), Vector3.zero);
@@ -476,13 +547,15 @@ namespace EjectionSeats
 
         public static bool BoundsTouch(Bounds b, List<Column> cols)
         {
-            foreach (var c in cols)
-            {
-                Bounds e = b; e.Expand(c.radius * 2f);
-                Vector3 s0 = c.origin + c.dir * c.start;
-                if (e.Contains(s0) || e.IntersectRay(new Ray(s0, c.dir))) return true;
-            }
+            foreach (var c in cols) if (Touches(b, c)) return true;
             return false;
+        }
+
+        static bool Touches(Bounds b, Column c)
+        {
+            b.Expand(c.radius * 2f);
+            Vector3 s0 = c.origin + c.dir * c.start;
+            return b.Contains(s0) || b.IntersectRay(new Ray(s0, c.dir));
         }
 
         /// <summary>
@@ -497,11 +570,34 @@ namespace EjectionSeats
             if (!src.isReadable) { Log.Dbg("mesh '" + src.name + "' not readable, cannot cut"); return 0; }
             Bounds wb = rend.bounds;
             if (spaceToWorld.HasValue) wb = TransformBounds(spaceToWorld.Value, wb);
-            if (!BoundsTouch(wb, cols)) return 0;
+            wb.Expand(0.1f);
+            cols = cols.FindAll(c => Touches(wb, c));   // only the columns that come near this mesh
+            if (cols.Count == 0) return 0;
 
             // spaceToWorld maps a foreign space (KSP's internal/IVA space) into the flight world
             Matrix4x4 l2w = spaceToWorld.HasValue ? spaceToWorld.Value * mf.transform.localToWorldMatrix : mf.transform.localToWorldMatrix;
             Vector3[] pv = src.vertices;
+            // Most props beside the way out lose nothing: find that out before unpacking the rest of the mesh
+            int subCount = src.subMeshCount;
+            var wv = new Vector3[pv.Length];
+            for (int i = 0; i < pv.Length; i++) wv[i] = l2w.MultiplyPoint3x4(pv[i]);
+            var subTris = new int[subCount][]; var near = new bool[subCount][];
+            bool any = false;
+            for (int sm = 0; sm < subCount; sm++)
+            {
+                if (src.GetTopology(sm) != MeshTopology.Triangles) continue;
+                int[] tr3 = subTris[sm] = src.GetTriangles(sm);
+                near[sm] = new bool[tr3.Length / 3];
+                for (int t = 0; t + 2 < tr3.Length; t += 3)
+                {
+                    Vector3 w0 = wv[tr3[t]], w1 = wv[tr3[t + 1]], w2 = wv[tr3[t + 2]];
+                    Vector3 wc = (w0 + w1 + w2) / 3f;
+                    float tr = Mathf.Sqrt(Mathf.Max((w0 - wc).sqrMagnitude, Mathf.Max((w1 - wc).sqrMagnitude, (w2 - wc).sqrMagnitude)));
+                    if (NearColumn(cols, wc, tr + 0.05f)) { near[sm][t / 3] = true; any = true; }
+                }
+            }
+            if (!any) return 0;
+
             Vector3[] nv = src.normals;
             Vector4[] tv = src.tangents;
             Vector2[] uv = src.uv;
@@ -521,67 +617,67 @@ namespace EjectionSeats
                 c = hasC ? cv[i] : Color.white
             };
 
-            var outV = new List<Vx>(pv.Length + 1024);
+            outV.Clear(); debV.Clear();
+            if (outV.Capacity < pv.Length * 2) outV.Capacity = pv.Length * 2 + 1024;
             for (int i = 0; i < pv.Length; i++) outV.Add(get(i));
-            var debV = new List<Vx>();
-            int subCount = src.subMeshCount;
             var keep = new List<int>[subCount];
             var deb = new List<int>[subCount];
             int removed = 0;
             float maxEdgeSq = maxEdge * maxEdge;
-            var stack = new Stack<KeyValuePair<Vx[], int>>();
 
             for (int sm = 0; sm < subCount; sm++)
             {
                 keep[sm] = new List<int>();
                 deb[sm] = new List<int>();
-                if (src.GetTopology(sm) != MeshTopology.Triangles) { keep[sm].AddRange(src.GetIndices(sm)); continue; }
-                int[] tris = src.GetTriangles(sm);
+                if (subTris[sm] == null) { keep[sm].AddRange(src.GetIndices(sm)); continue; }
+                int[] tris = subTris[sm];
                 for (int t = 0; t + 2 < tris.Length; t += 3)
                 {
-                    Vector3 w0 = l2w.MultiplyPoint3x4(pv[tris[t]]), w1 = l2w.MultiplyPoint3x4(pv[tris[t + 1]]), w2 = l2w.MultiplyPoint3x4(pv[tris[t + 2]]);
-                    Vector3 wc = (w0 + w1 + w2) / 3f;
-                    float tr = Mathf.Sqrt(Mathf.Max((w0 - wc).sqrMagnitude, Mathf.Max((w1 - wc).sqrMagnitude, (w2 - wc).sqrMagnitude)));
-                    if (!NearColumn(cols, wc, tr + 0.05f))
+                    if (!near[sm][t / 3])
                     {
                         keep[sm].Add(tris[t]); keep[sm].Add(tris[t + 1]); keep[sm].Add(tris[t + 2]);
                         continue;
                     }
                     // subdivide by longest-edge bisection until small, then classify each piece
                     stack.Clear();
-                    stack.Push(new KeyValuePair<Vx[], int>(new[] { get(tris[t]), get(tris[t + 1]), get(tris[t + 2]) }, 0));
+                    stack.Push(new Piece(get(tris[t]), get(tris[t + 1]), get(tris[t + 2]), 0));
                     while (stack.Count > 0)
                     {
                         var item = stack.Pop();
-                        Vx[] v = item.Key;
-                        Vector3 a = l2w.MultiplyPoint3x4(v[0].p), b = l2w.MultiplyPoint3x4(v[1].p), c = l2w.MultiplyPoint3x4(v[2].p);
+                        Vx v0 = item.a, v1 = item.b, v2 = item.c;
+                        Vector3 a = l2w.MultiplyPoint3x4(v0.p), b = l2w.MultiplyPoint3x4(v1.p), c = l2w.MultiplyPoint3x4(v2.p);
                         float e0 = (b - a).sqrMagnitude, e1 = (c - b).sqrMagnitude, e2 = (a - c).sqrMagnitude;
                         float em = Mathf.Max(e0, Mathf.Max(e1, e2));
-                        if (em > maxEdgeSq && item.Value < 12)
+                        bool small = em <= maxEdgeSq || item.depth >= 12;
+                        // only the rim of the hole needs small pieces: what is clear of every column stays whole
+                        // (the longest edge is never less than the reach of the piece from its middle)
+                        bool clear = !small && item.depth > 0 && !NearColumn(cols, (a + b + c) / 3f, Mathf.Sqrt(em) + 0.01f);
+                        bool inside = !small && !clear && hasN && AllInside(cols, a, b, c, l2w.MultiplyVector(v0.n).normalized, l2w.MultiplyVector(v1.n).normalized, l2w.MultiplyVector(v2.n).normalized);
+                        if (!small && !clear && !inside)
                         {
-                            int d = item.Value + 1;
-                            if (em == e0) { Vx m = Vx.Lerp(v[0], v[1], 0.5f); stack.Push(new KeyValuePair<Vx[], int>(new[] { v[0], m, v[2] }, d)); stack.Push(new KeyValuePair<Vx[], int>(new[] { m, v[1], v[2] }, d)); }
-                            else if (em == e1) { Vx m = Vx.Lerp(v[1], v[2], 0.5f); stack.Push(new KeyValuePair<Vx[], int>(new[] { v[0], v[1], m }, d)); stack.Push(new KeyValuePair<Vx[], int>(new[] { v[0], m, v[2] }, d)); }
-                            else { Vx m = Vx.Lerp(v[2], v[0], 0.5f); stack.Push(new KeyValuePair<Vx[], int>(new[] { v[0], v[1], m }, d)); stack.Push(new KeyValuePair<Vx[], int>(new[] { m, v[1], v[2] }, d)); }
+                            int d = item.depth + 1;
+                            if (em == e0) { Vx m = Vx.Lerp(v0, v1, 0.5f); stack.Push(new Piece(v0, m, v2, d)); stack.Push(new Piece(m, v1, v2, d)); }
+                            else if (em == e1) { Vx m = Vx.Lerp(v1, v2, 0.5f); stack.Push(new Piece(v0, v1, m, d)); stack.Push(new Piece(v0, m, v2, d)); }
+                            else { Vx m = Vx.Lerp(v2, v0, 0.5f); stack.Push(new Piece(v0, v1, m, d)); stack.Push(new Piece(m, v1, v2, d)); }
                             continue;
                         }
                         Vector3 nW = Vector3.Cross(b - a, c - a);
-                        if (hasN) nW = l2w.MultiplyVector(v[0].n + v[1].n + v[2].n);
+                        if (hasN) nW = l2w.MultiplyVector(v0.n + v1.n + v2.n);
                         nW = nW.sqrMagnitude > 1e-12f ? nW.normalized : Vector3.zero;
-                        if (InColumnFacing(cols, (a + b + c) / 3f, nW))
+                        if (inside || (!clear && InColumnFacing(cols, (a + b + c) / 3f, nW)))
                         {
                             removed++;
                             if (debrisRoot != null)
                             {
                                 int bi = debV.Count;
-                                debV.Add(v[0]); debV.Add(v[1]); debV.Add(v[2]);
+                                debV.Add(v0); debV.Add(v1); debV.Add(v2);
                                 deb[sm].Add(bi); deb[sm].Add(bi + 1); deb[sm].Add(bi + 2);
                             }
                         }
                         else
                         {
                             int bi = outV.Count;
-                            outV.Add(v[0]); outV.Add(v[1]); outV.Add(v[2]);
+                            outV.Add(v0); outV.Add(v1); outV.Add(v2);
                             keep[sm].Add(bi); keep[sm].Add(bi + 1); keep[sm].Add(bi + 2);
                         }
                     }
@@ -627,12 +723,8 @@ namespace EjectionSeats
             var m = new Mesh();
             m.name = name;
             if (v.Count > 65000) m.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
-            var p = new List<Vector3>(v.Count);
-            var n = new List<Vector3>(v.Count);
-            var t = new List<Vector4>(v.Count);
-            var u = new List<Vector2>(v.Count);
-            var u2 = new List<Vector2>(v.Count);
-            var c = new List<Color>(v.Count);
+            List<Vector3> p = bp, n = bn; List<Vector4> t = bt; List<Vector2> u = bu, u2 = bu2; List<Color> c = bc;
+            p.Clear(); n.Clear(); t.Clear(); u.Clear(); u2.Clear(); c.Clear();
             foreach (var x in v)
             {
                 if (xf.HasValue)

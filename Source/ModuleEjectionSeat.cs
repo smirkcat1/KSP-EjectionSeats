@@ -10,7 +10,7 @@ namespace EjectionSeats
     /// pod in the editor and installs ejection seats; then it exposes the seat options and an "Eject Crew"
     /// action (Abort group by default).
     /// </summary>
-    public class ModuleEjectionSeat : PartModule, IPartMassModifier, IPartCostModifier
+    public partial class ModuleEjectionSeat : PartModule, IPartMassModifier, IPartCostModifier
     {
         const string GROUP = "ejectionSeats";
         const string GROUP_TITLE = "Ejection Seats";
@@ -27,12 +27,16 @@ namespace EjectionSeats
         [UI_ChooseOption(scene = UI_Scene.Editor, affectSymCounterparts = UI_Scene.Editor)]
         public string seatVariant = "modern";
 
+        [KSPField(isPersistant = true, guiName = "Preset", guiActiveEditor = true, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
+        [UI_ChooseOption(scene = UI_Scene.Editor, affectSymCounterparts = UI_Scene.Editor)]
+        public string preset = EjectionPresets.Standard;
+
         [KSPField(isPersistant = true, guiName = "Ejection force", guiUnits = " g", guiFormat = "F0", guiActiveEditor = true, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
         [UI_FloatRange(minValue = 5f, maxValue = 50f, stepIncrement = 1f, scene = UI_Scene.Editor, affectSymCounterparts = UI_Scene.Editor)]
         public float ejectionG = 14f;
 
         [KSPField(isPersistant = true, guiName = "Rocket burn", guiUnits = " s", guiFormat = "F2", guiActiveEditor = true, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
-        [UI_FloatRange(minValue = 0.2f, maxValue = 1.5f, stepIncrement = 0.05f, scene = UI_Scene.Editor, affectSymCounterparts = UI_Scene.Editor)]
+        [UI_FloatRange(minValue = 0.01f, maxValue = 1.5f, stepIncrement = 0.01f, scene = UI_Scene.Editor, affectSymCounterparts = UI_Scene.Editor)]
         public float burnTime = 0.5f;
 
         [KSPField(isPersistant = true, guiName = "Pitch angle", guiUnits = "°", guiFormat = "F1", guiActiveEditor = true, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
@@ -56,6 +60,26 @@ namespace EjectionSeats
         [UI_FloatRange(minValue = 1f, maxValue = 10f, stepIncrement = 0.25f, scene = UI_Scene.Editor, affectSymCounterparts = UI_Scene.Editor)]
         public float chuteOpenTime = 5f;
 
+        // near the ground: separate and open the parachute right away, whatever the delays above say
+        [KSPField(isPersistant = true, guiName = "Fast chute when low", guiActiveEditor = true, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
+        [UI_Toggle(scene = UI_Scene.Editor, affectSymCounterparts = UI_Scene.Editor)]
+        public bool lowLevelChute = true;
+
+        [KSPField(isPersistant = true, guiName = "Who goes first", guiActiveEditor = true, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
+        [UI_ChooseOption(scene = UI_Scene.Editor, affectSymCounterparts = UI_Scene.Editor,
+            options = new[] { "seat", "front", "rear" }, display = new[] { "Seat order", "Front seats", "Rear seats" })]
+        public string ejectOrder = "seat";
+
+        // -1 = not set yet (new part, or a craft from an older version): takes sequenceInterval from Settings.cfg
+        [KSPField(isPersistant = true, guiName = "Time between seats", guiUnits = " s", guiFormat = "F2", guiActiveEditor = true, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
+        [UI_FloatRange(minValue = 0f, maxValue = 3f, stepIncrement = 0.05f, scene = UI_Scene.Editor, affectSymCounterparts = UI_Scene.Editor)]
+        public float ejectInterval = -1f;
+
+        // lets several cockpits/cabins on one Abort press leave in turn; the crew wait strapped in their seats
+        [KSPField(isPersistant = true, guiName = "Wait before firing", guiUnits = " s", guiFormat = "F1", guiActiveEditor = true, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
+        [UI_FloatRange(minValue = 0f, maxValue = 5f, stepIncrement = 0.1f, scene = UI_Scene.Editor, affectSymCounterparts = UI_Scene.Editor)]
+        public float ejectWait = 0f;
+
         [KSPField(isPersistant = true, guiName = "Blow canopy first", guiActiveEditor = true, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
         [UI_Toggle(scene = UI_Scene.Editor, affectSymCounterparts = UI_Scene.Editor)]
         public bool blowCanopy = true;
@@ -67,9 +91,10 @@ namespace EjectionSeats
         [KSPField(guiName = "Ejection", guiActive = true, guiActiveEditor = true, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
         public string status = "";
 
-        static readonly string[] tweakFields = { "seatEra", "seatVariant", "ejectionG", "burnTime", "ejectPitch", "ejectYaw", "chuteDelay", "chuteType", "chuteOpenTime", "blowCanopy", "showInterior" };
+        static readonly string[] tweakFields = { "seatEra", "seatVariant", "ejectionG", "burnTime", "ejectPitch", "ejectYaw", "chuteDelay", "chuteType", "chuteOpenTime", "lowLevelChute",
+                                                 "ejectOrder", "ejectInterval", "ejectWait", "blowCanopy", "showInterior" };
+        static readonly string[] crewOrderFields = { "ejectOrder", "ejectInterval" };   // pointless with a single seat
 
-        bool ejecting;
         bool analysisDirty = true;
         float nextAnalysis;
         bool previewOn;
@@ -102,6 +127,8 @@ namespace EjectionSeats
             ApplySeatOptions();
             foreach (var f in tweakFields)
                 Fields[f].OnValueModified += OnTweaked;
+            Fields["preset"].OnValueModified += OnPresetPicked;
+            if (ejectInterval < 0f) ejectInterval = Mathf.Clamp(EjectionSettings.Get().sequenceInterval, 0f, 3f);
 
             if (HighLogic.LoadedSceneIsEditor) GameEvents.onEditorShipModified.Add(OnShipModified);
             if (HighLogic.LoadedSceneIsFlight && installed && canopyGone) StartCoroutine(RestoreDamage());
@@ -112,6 +139,7 @@ namespace EjectionSeats
 
         void OnDestroy()
         {
+            ReleaseNameLock(true);
             GameEvents.onEditorShipModified.Remove(OnShipModified);
             ClearPreview();
         }
@@ -139,6 +167,7 @@ namespace EjectionSeats
         void OnTweaked(object o)
         {
             analysisDirty = true;
+            presetDirty = true;
             if (previewOn) BuildPreview();
         }
 
@@ -151,6 +180,7 @@ namespace EjectionSeats
 
         void Update()
         {
+            if (!ReferenceEquals(namePopupOwner, null)) ReleaseNameLock(false);
             if (!installed) return;
             if (HighLogic.LoadedSceneIsEditor && optionsEra != seatEra)
             {
@@ -159,6 +189,7 @@ namespace EjectionSeats
                 if (previewOn) BuildPreview();
                 MonoUtilities.RefreshPartContextWindow(part);
             }
+            if (HighLogic.LoadedSceneIsEditor) UpdatePresetUI();
             if (HighLogic.LoadedSceneIsEditor && analysisDirty && Time.realtimeSinceStartup > nextAnalysis)
             {
                 analysisDirty = false;
@@ -200,6 +231,7 @@ namespace EjectionSeats
                     if (expended) status = "Expended";
                     else if (crew == 0) status = "Armed (no crew)";
                     else status = "ARMED - " + crew + " seat(s)";
+                    RefreshCrewChoice();
                 }
             }
         }
@@ -210,6 +242,10 @@ namespace EjectionSeats
         public void RefreshUI()
         {
             foreach (var f in tweakFields) { Fields[f].guiActiveEditor = installed; Fields[f].guiActive = false; }
+            foreach (var f in crewOrderFields) Fields[f].guiActiveEditor = installed && part.CrewCapacity > 1;
+            Fields["preset"].guiActiveEditor = installed;
+            if (!installed) foreach (var e in new[] { "PresetReset", "PresetSave", "PresetSaveNew", "PresetRemove" }) Events[e].guiActiveEditor = false;
+            presetDirty = true;
             Fields["status"].guiActiveEditor = installed;
             Fields["status"].guiActive = installed;
             Events["InstallSeats"].guiActiveEditor = !installed;
@@ -221,6 +257,9 @@ namespace EjectionSeats
             BaseAction a = Actions["ActionEject"];
             a.active = installed;
             a.activeEditor = installed;
+            a = Actions["ActionEjectNext"];
+            a.active = a.activeEditor = installed && part.CrewCapacity > 1;
+            RefreshCrewChoice();
             MonoUtilities.RefreshPartContextWindow(part);
         }
 
@@ -267,6 +306,76 @@ namespace EjectionSeats
         [KSPEvent(guiName = "EJECT", guiActive = false, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
         public void EjectEvent() { Eject(); }
 
+        // ---- one kerbal at a time (cockpits and cabins with more than one aboard) ----
+        [KSPField(guiName = "Kerbal", guiActive = false, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
+        [UI_ChooseOption(scene = UI_Scene.Flight)]
+        public string ejectWho = "";
+
+        [KSPEvent(guiName = "Eject this kerbal", guiActive = false, groupName = GROUP, groupDisplayName = GROUP_TITLE)]
+        public void EjectChosen()
+        {
+            var pcm = part.protoModuleCrew.Find(c => c.name == ejectWho);
+            if (pcm != null) Eject(pcm);
+        }
+
+        [KSPAction(guiName = "Eject next kerbal")]
+        public void ActionEjectNext(KSPActionParam p)
+        {
+            if (p.type == KSPActionType.Deactivate || !installed || expended) return;
+            nextRequested = true;
+            EjectNextIfAsked();
+        }
+
+        bool nextRequested, allRequested;
+
+        void EjectNextIfAsked()
+        {
+            if (!nextRequested || ejectionInProgress) return;
+            nextRequested = false;
+            var plan = CockpitAnalyzer.Analyze(part, ejectPitch, ejectYaw, EjectionSettings.Get());
+            foreach (var pcm in EjectionDirector.InOrder(part.protoModuleCrew, plan, ejectOrder))
+                if (!SeatUsed(pcm)) { Eject(pcm); return; }
+        }
+
+        void RefreshCrewChoice()
+        {
+            if (!HighLogic.LoadedSceneIsFlight) return;
+            var names = new List<string>();
+            foreach (var c in part.protoModuleCrew) if (!SeatUsed(c)) names.Add(c.name);
+            bool show = installed && !expended && part.protoModuleCrew.Count > 1 && names.Count > 0;
+            if (names.Count > 0 && !names.Contains(ejectWho)) ejectWho = names[0];
+            var choice = Fields["ejectWho"].uiControlFlight as UI_ChooseOption;
+            if (choice != null) choice.options = choice.display = names.ToArray();
+            Fields["ejectWho"].guiActive = show;
+            Events["EjectChosen"].guiActive = show;
+            Events["EjectChosen"].guiActiveUncommand = show;
+            MonoUtilities.RefreshPartContextWindow(part);
+        }
+
+        // seats already fired on their own (IVA seat numbers); the others still work
+        [KSPField(isPersistant = true)] public string usedSeats = "";
+
+        public bool SeatUsed(ProtoCrewMember pcm)
+        {
+            return pcm != null && usedSeats.Length > 0 && Array.IndexOf(usedSeats.Split(','), pcm.seatIdx.ToString()) >= 0;
+        }
+
+        /// <summary>The hull is already cut and the cabin opened by an earlier ejection from this part.</summary>
+        public bool CabinOpened { get { return cabinOpen; } }
+
+        /// <summary>Called by the director when its kerbals have all left the cockpit.</summary>
+        public void EjectionDone(bool everyone, List<int> seats)
+        {
+            foreach (int i in seats)
+                if (Array.IndexOf(usedSeats.Split(','), i.ToString()) < 0) usedSeats += (usedSeats.Length > 0 ? "," : "") + i;
+            if (seats.Count > 0 && (everyone || usedSeats.Split(',').Length >= part.CrewCapacity)) expended = true;
+            ejectionInProgress = false;
+            shownCrew = -1;
+            RefreshUI();
+            if (allRequested) { allRequested = nextRequested = false; Eject(); }
+            else EjectNextIfAsked();
+        }
+
         [KSPAction(guiName = "Eject crew", actionGroup = KSPActionGroup.Abort)]
         public void ActionEject(KSPActionParam p)
         {
@@ -274,9 +383,14 @@ namespace EjectionSeats
         }
 
         // ------------------------------------------------------------------ ejection
-        public void Eject()
+        public void Eject() { Eject(null); }
+
+        /// <param name="only">Just this kerbal, or null for everyone aboard.</param>
+        public void Eject(ProtoCrewMember only)
         {
-            if (!HighLogic.LoadedSceneIsFlight || !installed || expended || ejecting) return;
+            if (!HighLogic.LoadedSceneIsFlight || !installed || expended) return;
+            // someone is already on the way out (this takes a few frames): the rest follow as soon as that is done
+            if (ejectionInProgress) { if (only == null) allRequested = true; return; }
             if (part.protoModuleCrew.Count == 0) { ScreenMessages.PostScreenMessage("No crew in " + part.partInfo.title + " to eject.", 3f); return; }
             if (vessel.packed || (TimeWarp.CurrentRate > 1f && TimeWarp.WarpMode == TimeWarp.Modes.HIGH))
             {
@@ -284,10 +398,17 @@ namespace EjectionSeats
                 ScreenMessages.PostScreenMessage("Ejection needs physics - dropping out of warp, try again.", 3f);
                 return;
             }
-            ejecting = true;
+            var who = new List<ProtoCrewMember>();
+            foreach (var c in part.protoModuleCrew)
+                if ((only == null || c == only) && !SeatUsed(c)) who.Add(c);
+            if (who.Count == 0)
+            {
+                ScreenMessages.PostScreenMessage((only != null ? only.name + "'s seat has" : "The occupied seats have") + " already been fired.", 3f);
+                return;
+            }
             ejectionInProgress = true;
             ScreenMessages.PostScreenMessage("<color=#ffaa00>EJECT EJECT EJECT</color>", 2f, ScreenMessageStyle.UPPER_CENTER);
-            EjectionDirector.Run(this);
+            EjectionDirector.Run(this, who, only == null);
         }
 
         /// <summary>After a reload, re-create the missing canopy / hole and the visible interior (no debris).</summary>

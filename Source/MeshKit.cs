@@ -48,6 +48,13 @@ namespace EjectionSeats
             Tri(a, c, d, hint);
         }
 
+        // ------------------------------------------------------------------ worn edges
+        readonly Dictionary<int, int> edgeSlots = new Dictionary<int, int>();
+
+        /// <summary>Bevelled edges of shapes drawn in "slot" use "edge" instead (paint worn lighter on the corners).</summary>
+        public void SetEdge(int slot, int edge) { edgeSlots[slot] = edge; }
+        int EdgeOf(int s) { int e; return edgeSlots.TryGetValue(s, out e) ? e : s; }
+
         // ------------------------------------------------------------------ rounded box
         static List<float> Coords(float h, float r, int k)
         {
@@ -119,9 +126,15 @@ namespace EjectionSeats
                             idx[i, j] = V(center + rot * pos, rot * n, new Vector2(p[u] / uvScale, p[w] / uvScale));
                         }
                     Vector3 hint = rot * faceN;
+                    int keep = slot, edge = r > 1e-4f && r <= 0.0225f ? EdgeOf(slot) : slot;
                     for (int i = 0; i < nu - 1; i++)
                         for (int j = 0; j < nw - 1; j++)
+                        {
+                            bool rim = cu[i] < -hi[u] - 1e-5f || cu[i + 1] > hi[u] + 1e-5f || cw[j] < -hi[w] - 1e-5f || cw[j + 1] > hi[w] + 1e-5f;
+                            slot = rim ? edge : keep;
                             Quad(idx[i, j], idx[i + 1, j], idx[i + 1, j + 1], idx[i, j + 1], hint);
+                        }
+                    slot = keep;
                 }
             }
         }
@@ -157,10 +170,8 @@ namespace EjectionSeats
             }
             for (int i = 0; i < sides; i++)
             {
-                Vector3 mid = (verts[ia[i]] + verts[ib[i + 1]]) * 0.5f;
-                Vector3 hint = mid - (a + b) * 0.5f;
-                hint -= ax * Vector3.Dot(hint, ax);
-                Quad(ia[i], ia[i + 1], ib[i + 1], ib[i], hint);
+                // outward = the vertex normals (positions won't do: verts are already scaled, a and b are not)
+                Quad(ia[i], ia[i + 1], ib[i + 1], ib[i], norms[ia[i]] + norms[ib[i + 1]]);
             }
             if (capA && ra > 1e-5f) Disc(a, -ax, p1, p2, ra, sides);
             if (capB && rb > 1e-5f) Disc(b, ax, p1, p2, rb, sides);
@@ -315,6 +326,138 @@ namespace EjectionSeats
                 int g = V(origin + rot * new Vector3(p.x, p.y, -h), side, new Vector2(0f, thick / uvScale));
                 Quad(a, c, e, g, side);
             }
+        }
+
+        /// <summary>Outline with its corners rounded off (radius limited by the sides next to each corner).</summary>
+        static List<Vector2> RoundCorners(Vector2[] o, float radius)
+        {
+            var l = new List<Vector2>();
+            int n = o.Length;
+            for (int i = 0; i < n; i++)
+            {
+                Vector2 p = o[i], a = o[(i + n - 1) % n] - p, b = o[(i + 1) % n] - p;
+                float turn = 180f - Vector2.Angle(a, b);
+                if (turn < 4f) { l.Add(p); continue; }
+                float t = Mathf.Min(radius, 0.45f * Mathf.Min(a.magnitude, b.magnitude));
+                Vector2 q0 = p + a.normalized * t, q1 = p + b.normalized * t;
+                int seg = turn > 50f ? 5 : 3;
+                for (int k = 0; k <= seg; k++)
+                {
+                    float u = k / (float)seg;
+                    l.Add((1f - u) * (1f - u) * q0 + 2f * u * (1f - u) * p + u * u * q1);
+                }
+            }
+            return l;
+        }
+
+        /// <summary>Sheet or cast part cut to an outline: rounded corners and a small bevel all round.</summary>
+        public void Panel(Vector2[] outline, float thick, Vector3 origin, Quaternion rot, float corner, float bevel)
+        {
+            var o = RoundCorners(outline, corner);
+            int n = o.Count;
+            float h = thick * 0.5f, sign = Area(o) >= 0f ? 1f : -1f, bev = Mathf.Min(bevel, h * 0.8f);
+            var nrm = new Vector2[n]; var ins = new Vector2[n];
+            for (int i = 0; i < n; i++)
+            {
+                Vector2 d0 = (o[i] - o[(i + n - 1) % n]).normalized, d1 = (o[(i + 1) % n] - o[i]).normalized;
+                Vector2 n0 = new Vector2(d0.y, -d0.x) * sign, n1 = new Vector2(d1.y, -d1.x) * sign;
+                Vector2 m = (n0 + n1).normalized;
+                nrm[i] = m;
+                ins[i] = o[i] - m * (bev / Mathf.Max(0.5f, Vector2.Dot(m, n0)));
+            }
+            int keep = slot, edge = EdgeOf(slot);
+            Vector3 nz = rot * Vector3.forward;
+            var tris = EarClip(ins);
+            foreach (float s in new[] { 1f, -1f })
+            {
+                var f = new int[n];
+                for (int i = 0; i < n; i++) f[i] = V(origin + rot * new Vector3(ins[i].x, ins[i].y, h * s), nz * s, ins[i] / uvScale);
+                for (int i = 0; i + 2 < tris.Count; i += 3) Tri(f[tris[i]], f[tris[i + 1]], f[tris[i + 2]], nz * s);
+                slot = edge;       // bevel
+                for (int i = 0; i < n; i++)
+                {
+                    int j = (i + 1) % n;
+                    Vector3 a = rot * new Vector3(nrm[i].x, nrm[i].y, s), b = rot * new Vector3(nrm[j].x, nrm[j].y, s);
+                    Quad(V(origin + rot * new Vector3(ins[i].x, ins[i].y, h * s), a, ins[i] / uvScale), V(origin + rot * new Vector3(ins[j].x, ins[j].y, h * s), b, ins[j] / uvScale),
+                         V(origin + rot * new Vector3(o[j].x, o[j].y, (h - bev) * s), b, o[j] / uvScale), V(origin + rot * new Vector3(o[i].x, o[i].y, (h - bev) * s), a, o[i] / uvScale), a + b);
+                }
+                slot = keep;
+            }
+            float len = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                int j = (i + 1) % n;
+                float l2 = len + (o[j] - o[i]).magnitude;
+                Vector3 a = rot * new Vector3(nrm[i].x, nrm[i].y, 0f), b = rot * new Vector3(nrm[j].x, nrm[j].y, 0f);
+                Quad(V(origin + rot * new Vector3(o[i].x, o[i].y, h - bev), a, new Vector2(len / uvScale, 0f)), V(origin + rot * new Vector3(o[j].x, o[j].y, h - bev), b, new Vector2(l2 / uvScale, 0f)),
+                     V(origin + rot * new Vector3(o[j].x, o[j].y, -h + bev), b, new Vector2(l2 / uvScale, thick / uvScale)), V(origin + rot * new Vector3(o[i].x, o[i].y, -h + bev), a, new Vector2(len / uvScale, thick / uvScale)), a + b);
+                len = l2;
+            }
+        }
+
+        /// <summary>
+        /// Stuffed cushion: width x height in the local XY plane, bulging towards local +Z, sewn into cols x rows
+        /// channels. The back is flat.
+        /// </summary>
+        public void Pillow(Vector3 center, Vector3 size, Quaternion rot, int cols, int rows, float groove = 0.3f)
+        {
+            var us = PillowLines(cols); var vs = PillowLines(rows);
+            int nu = us.Count, nv = vs.Count;
+            var p = new Vector3[nu, nv];
+            for (int i = 0; i < nu; i++)
+                for (int j = 0; j < nv; j++)
+                {
+                    float u = Mathf.Clamp(us[i], -1f, 1f), v = Mathf.Clamp(vs[j], -1f, 1f);
+                    bool skirt = i == 0 || j == 0 || i == nu - 1 || j == nv - 1;
+                    float au = Mathf.Abs(u), av = Mathf.Abs(v);
+                    float dome = Mathf.Pow(Mathf.Max(0f, 1f - Mathf.Pow(au, 5f)), 0.42f) * Mathf.Pow(Mathf.Max(0f, 1f - Mathf.Pow(av, 5f)), 0.42f);
+                    dome *= 1f - groove * Mathf.Max(Seam(u, cols), Seam(v, rows));
+                    float z = skirt ? 0f : 0.3f + 0.7f * dome;
+                    // sides draw in a little at the corners, like a stuffed cover
+                    p[i, j] = new Vector3(u * size.x * 0.5f * (1f - 0.05f * Mathf.Pow(av, 6f)), v * size.y * 0.5f * (1f - 0.05f * Mathf.Pow(au, 6f)), (z - 0.5f) * size.z);
+                }
+            var idx = new int[nu, nv];
+            for (int i = 0; i < nu; i++)
+                for (int j = 0; j < nv; j++)
+                {
+                    Vector3 du = p[Mathf.Min(nu - 1, i + 1), j] - p[Mathf.Max(0, i - 1), j], dv = p[i, Mathf.Min(nv - 1, j + 1)] - p[i, Mathf.Max(0, j - 1)];
+                    Vector3 n = Vector3.Cross(du, dv);
+                    if (n.z < 0f) n = -n;
+                    if (n.sqrMagnitude < 1e-14f) n = new Vector3(p[i, j].x, p[i, j].y, 0f);
+                    idx[i, j] = V(center + rot * p[i, j], rot * n.normalized, new Vector2(p[i, j].x - p[i, j].z * Mathf.Sign(us[i]) * Mathf.Pow(Mathf.Clamp01(Mathf.Abs(us[i])), 12f),
+                        p[i, j].y - p[i, j].z * Mathf.Sign(vs[j]) * Mathf.Pow(Mathf.Clamp01(Mathf.Abs(vs[j])), 12f)) / uvScale);   // cloth wraps round the sides
+                }
+            for (int i = 0; i < nu - 1; i++)
+                for (int j = 0; j < nv - 1; j++)
+                    Quad(idx[i, j], idx[i + 1, j], idx[i + 1, j + 1], idx[i, j + 1], norms[idx[i, j]] + norms[idx[i + 1, j + 1]]);
+            Vector3 bn = rot * Vector3.back;
+            int a0 = V(center + rot * p[0, 0], bn, Vector2.zero), a1 = V(center + rot * p[nu - 1, 0], bn, Vector2.right), a2 = V(center + rot * p[nu - 1, nv - 1], bn, Vector2.one), a3 = V(center + rot * p[0, nv - 1], bn, Vector2.up);
+            Quad(a0, a1, a2, a3, bn);
+        }
+
+        /// <summary>1 on a seam between channels, falling to 0 away from it.</summary>
+        static float Seam(float t, int n)
+        {
+            if (n < 2) return 0f;
+            float x = (t * 0.5f + 0.5f) * n, near = Mathf.Round(x);
+            if (near < 0.5f || near > n - 0.5f) return 0f;
+            float d = Mathf.Abs(x - near) / 0.17f;
+            return Mathf.Exp(-d * d);
+        }
+
+        static List<float> PillowLines(int n)
+        {
+            // dense at the rim and at every seam, sparse between
+            var l = new List<float> { -1.0001f, -1f, -0.985f, -0.95f, -0.88f, 0.88f, 0.95f, 0.985f, 1f, 1.0001f };
+            for (int i = 1; i < n; i++)
+            {
+                float s = i / (float)n * 2f - 1f, w = 2f / n;
+                l.Add(s); l.Add(s - 0.12f * w); l.Add(s + 0.12f * w); l.Add(s - 0.27f * w); l.Add(s + 0.27f * w);
+            }
+            if (n < 3) { l.Add(-0.7f); l.Add(-0.4f); l.Add(0.4f); l.Add(0.7f); if (n == 1) l.Add(0f); }
+            l.Sort();
+            for (int i = l.Count - 2; i > 0; i--) if (l[i + 1] - l[i] < 0.012f && Mathf.Abs(l[i]) < 0.9f) l.RemoveAt(i);
+            return l;
         }
 
         /// <summary>Smooth Catmull-Rom path through the points.</summary>
@@ -479,17 +622,16 @@ namespace EjectionSeats
 
         static float FabricHeight(int x, int y, int N)
         {
-            float v = Mathf.Repeat(y / (float)N * 4f, 1f);
-            float pad = Mathf.Sqrt(Mathf.Max(0f, Mathf.Sin(v * Mathf.PI)));       // soft stitched channels
-            float weave = ((x + y) & 1) == 0 ? 0.006f : 0f;
-            return pad + weave;
+            // heavy woven cover with soft creases (the stitched channels are modelled)
+            float weave = ((x / 2 + y / 2) & 1) == 0 ? 0.10f : 0f;
+            return weave + 0.45f * HullMottle(x * 2, y * 2, N * 2);
         }
 
         public static Texture2D FabricNormal
         {
             get
             {
-                if (fabricN == null) { const int N = 128; fabricN = NormalFromHeight("es_fabric_n", N, 0.75f, (x, y) => FabricHeight(x, y, N)); }
+                if (fabricN == null) { const int N = 128; fabricN = NormalFromHeight("es_fabric_n", N, 0.6f, (x, y) => FabricHeight(x, y, N)); }
                 return fabricN;
             }
         }
@@ -584,27 +726,32 @@ namespace EjectionSeats
                 Mathf.Lerp(hullNoise[ix & 15, (iy + 1) & 15], hullNoise[(ix + 1) & 15, (iy + 1) & 15], tx), ty);
         }
 
-        /// <summary>Height field: stock = broad clean plates; ReStock = finer plating with fasteners.</summary>
+        // ReStock look: a few uneven panel joints per tile, with countersunk fasteners along them
+        static readonly int[] rsX = { 0, 98, 171 }, rsY = { 0, 61, 158 };
+
+        static float RsJoint(int x, int y)
+        {
+            float d = 99f;
+            foreach (int a in rsX) d = Mathf.Min(d, Mathf.Min(Mathf.Abs(x - a), 256 - Mathf.Abs(x - a)));
+            // one horizontal joint is broken off half way, so the tile doesn't read as a grid
+            foreach (int b in rsY) if (b != 61 || (x > 98 && x < 171)) d = Mathf.Min(d, Mathf.Min(Mathf.Abs(y - b), 256 - Mathf.Abs(y - b)));
+            return d;
+        }
+
+        /// <summary>Height field: stock = broad clean plates; ReStock = uneven panels with fasteners.</summary>
         static float HullHeight(int x, int y, bool restock)
         {
-            int period = restock ? 128 : 256;
-            float h = (x % period <= 1 || y % period <= 1) ? -1f : 0f;
-            if (restock)
-            {
-                // staggered ribbed plating, like ReStock's capsule skins
-                int row = y / 32, off = (row & 1) * 32;
-                if (y % 32 < 7 && (x + off) % 64 >= 6) h = Mathf.Min(h, -0.75f);
-            }
-            if (restock)
-            {
-                int rx = x % 128, ry = y % 128;
-                foreach (int cx in new[] { 9, 119 })
-                    foreach (int cy in new[] { 9, 119 })
-                    {
-                        float d = Mathf.Sqrt((rx - cx) * (rx - cx) + (ry - cy) * (ry - cy));
-                        if (d < 2.5f) h += 0.8f * Mathf.Cos(d / 2.5f * Mathf.PI * 0.5f);
-                    }
-            }
+            if (!restock) return (x <= 1 || y <= 1) ? -1f : 0f;
+            float h = RsJoint(x, y) <= 1f ? -1f : 0f;
+            foreach (int cx in rsX)
+                foreach (int cy in rsY)
+                    foreach (int sx in new[] { -9, 9 })
+                        foreach (int sy in new[] { -9, 9 })
+                        {
+                            float dx = Mathf.Repeat(x - cx - sx + 128f, 256f) - 128f, dy = Mathf.Repeat(y - cy - sy + 128f, 256f) - 128f;
+                            float d = Mathf.Sqrt(dx * dx + dy * dy);
+                            if (d < 3.2f) h = d < 2.2f ? 0.5f : -0.5f;
+                        }
             return h;
         }
 
@@ -620,9 +767,22 @@ namespace EjectionSeats
             for (int y = 0; y < N; y++)
                 for (int x = 0; x < N; x++)
                 {
-                    float m = HullMottle(x, y, N);
-                    float g = restock ? 0.80f + 0.20f * m : 0.95f + 0.05f * m;
-                    if (HullHeight(x, y, restock) < -0.5f) g *= restock ? 0.84f : 0.90f;
+                    float m = HullMottle(x, y, N), fine = HullMottle(x * 5 + 37, y * 5 + 11, N), hgt = HullHeight(x, y, restock);
+                    float g;
+                    if (restock)
+                    {
+                        // semi-gloss paint with grime gathered along the joints and a few streaks
+                        g = 0.90f + 0.10f * m - 0.05f * fine * m;
+                        g *= 1f - 0.13f * Mathf.Exp(-RsJoint(x, y) / 5f);
+                        g *= 1f - 0.05f * Mathf.Clamp01(HullMottle(x * 3, y / 3, N) - 0.55f) * 2f;
+                    }
+                    else
+                    {
+                        // soft hand-painted stock look: gentle mottling, slightly darker towards the seams
+                        int e = Mathf.Min(Mathf.Min(x, 255 - x), Mathf.Min(y, 255 - y));
+                        g = 0.94f + 0.06f * m - 0.05f * Mathf.Exp(-e / 14f);
+                    }
+                    if (hgt < -0.4f) g *= restock ? 0.62f : 0.82f; else if (hgt > 0.4f) g *= 1.05f;
                     px[y * N + x] = new Color(g, g, g, 1f);
                 }
             t.SetPixels(px); t.Apply(true);
@@ -634,7 +794,7 @@ namespace EjectionSeats
         {
             Texture2D t = restock ? hullReStockN : hullStockN;
             if (t != null) return t;
-            t = NormalFromHeight(restock ? "es_hull_rs_n" : "es_hull_n", 256, restock ? 0.9f : 0.8f, (x, y) => HullHeight(x, y, restock));
+            t = NormalFromHeight(restock ? "es_hull_rs_n" : "es_hull_n", 256, restock ? 0.8f : 0.8f, (x, y) => HullHeight(x, y, restock));
             if (restock) hullReStockN = t; else hullStockN = t;
             return t;
         }
@@ -778,7 +938,7 @@ namespace EjectionSeats
             }
         }
 
-        /// <summary>Quilted cushion fabric: diamond stitching with soft shading.</summary>
+        /// <summary>Cushion and strap cloth: heavy weave with soft shading.</summary>
         public static Texture2D Fabric
         {
             get
@@ -794,8 +954,7 @@ namespace EjectionSeats
                     for (int y = 0; y < N; y++)
                         for (int x = 0; x < N; x++)
                         {
-                            float v = Mathf.Repeat(y / (float)N * 4f, 1f);
-                            float g = 0.91f + 0.09f * Mathf.Sqrt(Mathf.Max(0f, Mathf.Sin(v * Mathf.PI)));
+                            float g = 0.90f + 0.08f * HullMottle(x * 2, y * 2, N * 2) + (((x / 2 + y / 2) & 1) == 0 ? 0.02f : 0f);
                             g *= 0.985f + 0.015f * (float)rnd.NextDouble();
                             px[y * N + x] = new Color(g, g, g, 1f);
                         }

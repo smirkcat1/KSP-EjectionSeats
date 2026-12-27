@@ -25,11 +25,14 @@ each kerbal should leave, finds the canopy and plans a clear path out of the cra
 
 **Features**
 
-* Eight seats in three eras:
-  * Modern: ACES II, Martin-Baker US16E, Zvezda K-36D.
-  * Cold War: Martin-Baker Mk 4/5, Martin-Baker Mk 7, KM-1.
-  * World War II: Heinkel He 162, Heinkel He 219.
-* Each seat has a stock look, and a ReStock look when ReStock is installed.
+* Twelve seats in three eras:
+  * Modern: ACES II, Martin-Baker US16E, Zvezda K-36D, Stencel S-III-S.
+  * Cold War: Martin-Baker Mk 4/5, Martin-Baker Mk 7, KM-1, Douglas ESCAPAC, Lockheed C-2.
+  * World War II: Heinkel He 162, Heinkel He 219, Saab 21.
+* Each seat has a stock look, and its own more detailed ReStock version when ReStock is installed.
+* Presets for the seat settings, which you can change, save and add to.
+* Choose the crew's ejection order, or eject one kerbal at a time.
+* Near the ground the parachute opens almost at once, like the low-level mode of real seats.
 * Adjustable ejection force (5–50 g), burn time, pitch and yaw angle, parachute delay and opening time.
 * The canopy blows off, or a hole is cut through the hull, and the cockpit interior stays visible afterwards.
 * The kerbal straps in, rides the catapult rail and rocket, separates from the seat and opens a parachute.

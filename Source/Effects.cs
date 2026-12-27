@@ -16,7 +16,21 @@ namespace EjectionSeats
         readonly List<SrbSmoke> smokes = new List<SrbSmoke>();
         float smokePower;
         AudioSource audioSrc;
-        bool thrusting;
+        bool thrusting, lit;
+        // Every real-time light makes KSP draw everything near it again, so with many seats firing at once only a few
+        // of them light up their surroundings, and the smoke trails share the work.
+        const int MaxLights = 3;
+        static int thrustCount, litCount;
+
+        /// <summary>Share of its full smoke each trail makes: 1 for up to four motors at once, then less each.</summary>
+        public static float SmokeShare { get { return thrustCount <= 4 ? 1f : Mathf.Sqrt(4f / thrustCount); } }
+
+        void Count(bool on)
+        {
+            thrustCount = Mathf.Max(0, thrustCount + (on ? 1 : -1));
+            if (on) { lit = litCount < MaxLights; if (lit) litCount++; }
+            else if (lit) { lit = false; litCount = Mathf.Max(0, litCount - 1); }
+        }
 
         // layered flame: camera-facing sheets along the exhaust axis, plus a round glow at the nozzle
         class FlameSheet
@@ -54,6 +68,7 @@ namespace EjectionSeats
                 l.color = pc.flameColor;
                 l.range = pc.lightRange;
                 l.intensity = 0f;
+                l.enabled = false;
                 fx.lights.Add(l);
             }
 
@@ -334,6 +349,7 @@ namespace EjectionSeats
         {
             if (on == thrusting) return;
             thrusting = on;
+            Count(on);
             if (on)
             {
                 thrustAge = 0f;
@@ -358,7 +374,13 @@ namespace EjectionSeats
             float target = thrusting ? 1f + 0.45f * Mathf.Exp(-thrustAge * 11f) : 0f;
             power = Mathf.MoveTowards(power, target, Time.deltaTime * (thrusting ? 16f : 6f));
             float flicker = power * (1.1f + UnityEngine.Random.value * 0.5f) * (plume != null ? plume.lightIntensity : 1f);
-            foreach (var l in lights) if (l != null) l.intensity = Mathf.MoveTowards(l.intensity, flicker, Time.deltaTime * 40f);
+            foreach (var l in lights)
+            {
+                if (l == null) continue;
+                l.intensity = Mathf.MoveTowards(l.intensity, lit || !thrusting && l.enabled ? flicker : 0f, Time.deltaTime * 40f);
+                bool shine = l.intensity > 0.01f;
+                if (l.enabled != shine) l.enabled = shine;
+            }
             // smoke carries on thinning for a moment after burnout, as a solid motor tails off
             smokePower = thrusting ? 1f : Mathf.MoveTowards(smokePower, 0f, Time.deltaTime / 1.6f);
             foreach (var sm in smokes) if (sm != null) sm.power = smokePower;
@@ -366,6 +388,7 @@ namespace EjectionSeats
 
         void OnDestroy()
         {
+            if (thrusting) { thrusting = false; Count(false); }
             foreach (var pe in kspEmitters) if (pe != null) EffectBehaviour.RemoveParticleEmitter(pe);
             foreach (var f in sheets) if (f.mesh != null) Destroy(f.mesh);
         }
@@ -483,7 +506,7 @@ namespace EjectionSeats
             Follow();
             // more smoke per second the faster the motor moves through the air, so the trail stays solid
             float speed = body != null ? (body.velocity + Krakensbane.GetFrameVelocityV3f()).magnitude : 0f;
-            em.rateOverTimeMultiplier = (perSecond + perMetre * speed) * power;
+            em.rateOverTimeMultiplier = (perSecond + perMetre * speed) * power * SeatRocketFX.SmokeShare;
         }
 
         void OnDestroy()
@@ -613,6 +636,7 @@ namespace EjectionSeats
 
         public static void Flash(Vector3 pos, float range, float duration)
         {
+            if (FadeLight.Live >= 3) return;
             var go = new GameObject("EjectionSeat_Flash");
             go.transform.position = pos;
             var l = go.AddComponent<Light>();
@@ -699,12 +723,15 @@ namespace EjectionSeats
                       new[] { new GradientAlphaKey(0.8f, 0f), new GradientAlphaKey(0f, 1f) });
             col.color = g;
 
-            var lgo = new GameObject("glow");
-            lgo.transform.SetParent(n, false);
-            lgo.transform.localPosition = new Vector3(0f, 0f, 0.15f);
-            var l = lgo.AddComponent<Light>();
-            l.type = LightType.Point; l.color = new Color(1f, 0.6f, 0.3f); l.range = 4f; l.intensity = 3f;
-            lights.Add(l);
+            if (lights.Count == 0)   // one light for the pair of motors
+            {
+                var lgo = new GameObject("glow");
+                lgo.transform.SetParent(n, false);
+                lgo.transform.localPosition = new Vector3(0f, 0f, 0.15f);
+                var l = lgo.AddComponent<Light>();
+                l.type = LightType.Point; l.color = new Color(1f, 0.6f, 0.3f); l.range = 5f; l.intensity = 3f;
+                lights.Add(l);
+            }
             flame.Play(); smoke.Play();
         }
 
@@ -752,6 +779,9 @@ namespace EjectionSeats
     public class FadeLight : MonoBehaviour
     {
         public float duration = 0.3f;
+        public static int Live;
+        void OnEnable() { Live++; }
+        void OnDisable() { Live--; }
         float t; Light l; float i0;
         void Start() { l = GetComponent<Light>(); i0 = l.intensity; }
         void Update()

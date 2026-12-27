@@ -49,6 +49,25 @@ To update, delete the old `GameData/EjectionSeats` folder first, then install th
 Once a kerbal's parachute is open, you can right-click the kerbal and press **Cut parachute** to drop away from it.
 They can still open their own EVA parachute afterwards.
 
+## Presets
+
+Under **Preset** in the same menu you can pick ready-made settings such as Gentle, Fast jet or Low level. Picking one
+replaces the current force, burn, parachute and crew order settings (not the seat itself). After changing something:
+
+* **Save changes to "..."** updates that preset, and **Go back to "..."** undoes your changes.
+* **Save as new preset...** makes your own.
+* **Restore original** brings back an included preset you changed; **Delete preset** removes one of your own.
+
+Your presets are stored in `PluginData/EjectionSeats/Presets.cfg` in the KSP folder, not in `GameData`, so they
+survive updates.
+
+## More than one kerbal
+
+* **Who goes first** and **Time between seats** set the order the crew leave in. By default they go 0.2 s apart; 0 sends everyone at once.
+* **Wait before firing** holds this cockpit or cabin back, so several can leave in turn from one Abort press.
+* In flight, choose a **Kerbal** and press **Eject this kerbal** to send just one. The **Eject next kerbal** action
+  does the same for whoever is next in line. The others can still eject later.
+
 ## Seat plumes
 
 Each seat has its own rocket plume, set in `GameData/EjectionSeats/Plumes/EjectionSeats_Plumes.cfg`. See the

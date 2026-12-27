@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.4.0
+
+New
+
+* Presets: pick a set of seat settings from the right-click menu in the VAB/SPH. Six are included (Standard, Gentle,
+  Fast jet, Low level, High altitude, Passenger cabin). Change one and press "Save changes to ...", or make your own
+  with "Save as new preset...". Your presets are kept outside GameData, so updating the mod doesn't lose them.
+* Fast chute when low: close to the ground, the kerbal leaves the seat and the parachute opens almost at once
+  instead of after the normal delays. On by default; can be switched off per cockpit.
+* Crew ejection order: front or rear seats first, the time between seats, and a wait before a cockpit fires, so
+  several cockpits or cabins can leave in turn from one Abort press.
+* Eject one kerbal: with more than one aboard, pick who leaves from the right-click menu, or use the new
+  "Eject next kerbal" action. The others keep flying and can still eject later.
+* Four new seats: Stencel S-III-S (AV-8B), Douglas ESCAPAC (A-4, A-7), Lockheed C-2 (F-104) and Saab 21.
+
+Changed
+
+* All the seats are remodelled after museum photos: rounded, bevelled metalwork, stitched cushions, proper buckles and
+  hoses, and shapes much closer to the real seats.
+* Every seat now has its own ReStock version, with ReStock-style paint and extra panels, bolts, cables and boxes. Before,
+  most of them were just the stock seat made darker.
+* Seats in a cockpit now fire 0.2 s apart by default (was 0.35 s). "Time between seats" still sets it, and 0 sends
+  everyone at the same moment.
+* Much lighter with many ejections at once: only a few rocket motors light up their surroundings, each parachute's
+  lines are one object instead of 18, kerbals and seats are created spread over several frames, and collision checks
+  no longer grow with the square of the number of kerbals.
+* Much quicker ejections: the seats fire as soon as the canopy is out of their way, instead of always waiting about
+  0.8 s after pressing Abort.
+* Rocket burn can be set from 0.01 s (was 0.2 s), in steps of 0.01 s.
+
+Fixed
+
+* Ejecting kerbals knocking the craft off course or spinning it, worst in pods with several crew. KSP switched
+  collisions between the kerbal and the hull around them back on a moment after they left the crew list.
+* Kerbals hanging beside the cockpit for up to a second before flying off. KSP holds a kerbal at the hatch for a second
+  after they go outside, which stopped the seat just after it had fired.
+* The canopy or hatch opening failing to blow off when ejecting from a moving craft (since 1.3.0): the hole was cut
+  where the cockpit had been a frame earlier.
+* Crew cabins were cut open from wall to wall, so from the side you looked straight through them instead of at the
+  interior. Now only the roof comes off, and the walls are solid from the inside.
+* Parachutes staying in the sky after the kerbal under them died. They now disappear with the kerbal.
+* The jettisoned canopy or hatch was invisible from below. It now has an inside and solid edges.
+* Some tubes on the seats were partly see-through from certain sides.
+* A seat whose motor burns out before leaving the rail no longer keeps a full load of solid fuel.
+
 ## 1.3.1
 
 * Seat parachutes now use the real parachute model with RealChute installed. RealChute replaces the stock parachute

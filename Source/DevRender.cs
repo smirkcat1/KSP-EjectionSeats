@@ -18,7 +18,11 @@ namespace EjectionSeats
         void Start()
         {
             string flag = Path.Combine(KSPUtil.ApplicationRootPath, "GameData/EjectionSeats/PluginData/render.flag");
-            if (File.Exists(flag)) StartCoroutine(Run(File.ReadAllText(flag).Trim()));
+            if (File.Exists(flag)) 
+            {
+                var l = File.ReadAllLines(flag);   // folder, then optionally the seat ids to photograph (both looks, close-ups only, rocket off)
+                StartCoroutine(Run(l[0].Trim(), l.Length > 1 ? l[1].Split(',') : null));
+            }
         }
 
         static void SetLayer(GameObject go)
@@ -26,7 +30,7 @@ namespace EjectionSeats
             foreach (var t in go.GetComponentsInChildren<Transform>(true)) t.gameObject.layer = Layer;
         }
 
-        IEnumerator Run(string outDir)
+        IEnumerator Run(string outDir, string[] only)
         {
             Directory.CreateDirectory(outDir);
             AudioListener.volume = 0f;
@@ -52,8 +56,20 @@ namespace EjectionSeats
             foreach (var v in SeatVariant.All)
                 foreach (bool rs in new[] { false, true })
                 {
+                    if (only != null && Array.IndexOf(only, v.id) < 0) continue;
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
                     var m = SeatModel.Build(v, S.seatScale, rs);
+                    int verts = 0; foreach (var mf in m.root.GetComponentsInChildren<MeshFilter>(true)) if (mf.sharedMesh != null) verts += mf.sharedMesh.vertexCount;
+                    Debug.Log("[EjectionSeats] devrender " + v.id + (rs ? " restock " : " stock ") + verts + " verts, " + clock.ElapsedMilliseconds + " ms");
                     m.root.transform.position = stage;
+                    if (only != null)
+                    {
+                        SetLayer(m.root);
+                        yield return null;
+                        Shoot(cam, rt, null, stage + new Vector3(0f, 0.24f, 0f), 2.05f, Path.Combine(outDir, v.id + (rs ? "_restock_close.png" : "_stock_close.png")));
+                        DestroyImmediate(m.root);
+                        continue;
+                    }
                     var fx = SeatRocketFX.Create(m.root, m.nozzles, S, v);
                     SetLayer(m.root);
                     fx.SetThrust(true);
@@ -64,7 +80,7 @@ namespace EjectionSeats
                     DestroyImmediate(m.root);
                 }
 
-            foreach (var name in new[] { "mk1pod.v2", "Mark1Cockpit", "mk1pod" })
+            if (only == null) foreach (var name in new[] { "mk1pod.v2", "Mark1Cockpit", "mk1pod" })
             {
                 var ap = PartLoader.getPartInfoByName(name);
                 if (ap == null || ap.partPrefab == null) continue;

@@ -22,7 +22,10 @@ namespace EjectionSeats
         public float railLength;
         public float chuteDelay;
         public float chuteOpenTime = 2f;
-        public float startDelay;    // time strapped in before the seat fires (canopy jettison, seat order)
+        public bool lowLevelChute = true;   // skip the delays when the ground is close
+        bool lowLevel;
+        public float startDelay;    // extra wait once the way out is clear (chosen wait, seat order)
+        public CanopyGate gate;     // opens when the canopy is out of the way (null = nothing to wait for)
         public bool hasIvaPelvis;   // where the kerbal's pelvis was in the IVA seat (cockpit space)
         public Vector3 ivaPelvisLocal;
         Vector3 fitPelvis;          // pelvis in the EVA kerbal's own frame, seated pose
@@ -265,6 +268,22 @@ namespace EjectionSeats
         }
         float restoreTolAt = -1f;
 
+        /// <summary>Where this seat starts and which way it goes, right now (for CanopyGate).</summary>
+        public bool EscapePath(out Vector3 origin, out Vector3 dir)
+        {
+            origin = dir = Vector3.zero;
+            if (!CockpitAlive || eva == null) return false;
+            origin = CockpitPoint(localStart); dir = cockpit.transform.TransformDirection(localDir);
+            return true;
+        }
+
+        /// <summary>How far the seat has gone t seconds after firing, relative to the craft.</summary>
+        public float TravelAfter(float t)
+        {
+            float b = Mathf.Max(burnTime, Mathf.Sqrt(2f * railLength / Mathf.Max(1f, accel)));   // the rail always runs at full force
+            return t <= b ? 0.5f * accel * t * t : 0.5f * accel * b * b + accel * b * (t - b);
+        }
+
         public static EjectionSequence Attach(KerbalEVA eva)
         {
             return eva.gameObject.AddComponent<EjectionSequence>();
@@ -275,7 +294,9 @@ namespace EjectionSeats
         void Start()
         {
             running.Add(this);
-            IgnoreVessel(true);
+            GameEvents.OnCollisionIgnoreUpdate.Add(CollisionsReset);
+            MuteCollisions();
+            IgnoreVessel(true, true);
             StartCoroutine(Run());
         }
 
@@ -286,7 +307,8 @@ namespace EjectionSeats
         // thousands of physics calls per step.
         const float ReapplyEvery = 0.25f;      // real seconds, safety net
         const float IgnoreRadius = 40f;        // metres from the kerbal
-        readonly List<Collider> myCols = new List<Collider>();
+        readonly List<Collider> myCols = new List<Collider>(), allMine = new List<Collider>();
+        float nextMine = -1f, mineAt = -1f;
         readonly List<Collider> tmpCols = new List<Collider>();
         int ignoreSig;
         float nextIgnore;
@@ -294,14 +316,27 @@ namespace EjectionSeats
         /// <summary>The kerbal's own colliders that can take part in collisions right now (cached list, no garbage).</summary>
         List<Collider> MyColliders()
         {
+            // the hierarchy is searched a few times a second, what is switched on is looked at once per physics step
+            float now = Time.fixedTime;
+            if (Time.unscaledTime >= nextMine) { nextMine = Time.unscaledTime + ReapplyEvery; mineAt = -1f; allMine.Clear(); if (eva != null) eva.GetComponentsInChildren(true, allMine); }
+            if (mineAt == now) return myCols;
+            mineAt = now;
             myCols.Clear();
-            if (eva != null) eva.GetComponentsInChildren(false, myCols);
-            for (int i = myCols.Count - 1; i >= 0; i--)
-            {
-                var c = myCols[i];
-                if (c == null || !c.enabled || c.isTrigger) myCols.RemoveAt(i);
-            }
+            foreach (var c in allMine) if (c != null && c.enabled && !c.isTrigger && c.gameObject.activeInHierarchy) myCols.Add(c);
             return myCols;
+        }
+
+        // counted once per physics step for the whole crew (they share the list)
+        static List<Collider> countedList;
+        static float countedAt = -1f;
+        static int countedOn;
+
+        static int CraftCollidersOn(List<Collider> list)
+        {
+            if (ReferenceEquals(list, countedList) && countedAt == Time.fixedTime) return countedOn;
+            countedList = list; countedAt = Time.fixedTime; countedOn = 0;
+            foreach (var c in list) if (c != null && c.enabled && c.gameObject.activeInHierarchy) countedOn++;
+            return countedOn;
         }
 
         /// <summary>Changes whenever a collider involved is switched on/off or the vessels pack/unpack.</summary>
@@ -309,17 +344,52 @@ namespace EjectionSeats
         {
             int sig = 17;
             foreach (var c in MyColliders()) sig = sig * 31 + c.GetInstanceID();
-            int on = 0;
-            foreach (var c in vesselColliders) if (c != null && c.enabled && c.gameObject.activeInHierarchy) on++;
-            sig = sig * 31 + on;
+            sig = sig * 31 + CraftCollidersOn(vesselColliders);
             sig = sig * 31 + running.Count;
             if (eva != null && eva.vessel != null && eva.vessel.packed) sig ^= 0x5bd1e995;
             if (cockpit != null && cockpit.vessel != null && cockpit.vessel.packed) sig ^= 0x1b873593;
             return sig;
         }
 
+        // KSP rebuilds its own list of ignored collisions whenever a vessel appears (every ejected kerbal is one), a few
+        // physics steps after asking for it, and that turns kerbal/craft collisions back on. A kerbal sitting inside
+        // the hull was then pushed out by it and the push span the craft. So: no collisions at all while inside, and
+        // for the few steps a later rebuild takes.
+        const int ResetSteps = 4;
+        const float MuteAboveGround = 15f;   // metres: lower than this, never risk falling through the ground
+        int resetSteps;
+        Rigidbody body;
+        bool muted;
+
+        void CollisionsReset()
+        {
+            if (collisionsRestored || done) return;
+            resetSteps = ResetSteps;
+            SeatsChanged();
+            nextIgnore = nextSeatGuard = 0f;
+            MuteCollisions();
+        }
+
+        void MuteCollisions()
+        {
+            if (eva == null) return;
+            if (body == null) { body = eva.GetComponent<Rigidbody>(); if (body == null) return; }
+            bool inside = CockpitAlive && (Phase == null || Phase == "sit" || Phase == "rail");
+            bool high = eva.vessel != null && eva.vessel.radarAltitude > MuteAboveGround;
+            bool want = !done && !collisionsRestored && (inside || (resetSteps > 0 && high));
+            if (want) { body.detectCollisions = false; muted = true; }
+            else if (muted)
+            {
+                body.detectCollisions = true; muted = false;
+                ignoreSig = seatSig = 0; nextIgnore = nextSeatGuard = nextMine = 0f;   // nothing was kept applied meanwhile
+            }
+        }
+
         void FixedUpdate()
         {
+            if (resetSteps > 0) { resetSteps--; nextIgnore = nextSeatGuard = 0f; }
+            MuteCollisions();
+            if (muted) return;   // touching nothing at all: no pairs to keep up
             GuardSeats();
             if (collisionsRestored || done || eva == null) return;
             int sig = CollisionSignature();
@@ -337,12 +407,20 @@ namespace EjectionSeats
         static readonly List<GameObject> standIns = new List<GameObject>();
         float separatedAt = -1f;
         bool seatGuardOver;
-        readonly List<Collider> seatCols = new List<Collider>();
         int seatSig;
         float nextSeatGuard;
 
-        void SeatColliders(List<Collider> into)
+        // one list for everyone, renewed when a seat appears or switches its colliders, and a few times a second
+        static readonly List<Collider> seatCols = new List<Collider>();
+        static float seatColsUntil = -1f;
+
+        public static void SeatsChanged() { seatColsUntil = -1f; }
+
+        void SeatColliders()
         {
+            if (Time.unscaledTime < seatColsUntil) return;
+            seatColsUntil = Time.unscaledTime + 0.1f;
+            var into = seatCols;
             into.Clear();
             standIns.RemoveAll(g => g == null);
             foreach (var g in standIns)
@@ -363,11 +441,11 @@ namespace EjectionSeats
         {
             if (seatGuardOver || eva == null) return;
             bool over = separatedAt >= 0f && Time.time - separatedAt >= SeatNoCollideAfter;
-            SeatColliders(seatCols);
+            SeatColliders();
             if (seatCols.Count == 0) { if (over) seatGuardOver = true; return; }
             var mine = MyColliders();
             int sig = 23;
-            foreach (var s in seatCols) sig = sig * 31 + s.GetInstanceID();
+            foreach (var s in seatCols) if (s != null) sig = sig * 31 + s.GetInstanceID();
             foreach (var k in mine) sig = sig * 31 + k.GetInstanceID();
             if (!over && sig == seatSig && Time.unscaledTime < nextSeatGuard) return;
             seatSig = sig;
@@ -375,7 +453,7 @@ namespace EjectionSeats
             foreach (var s in seatCols)
                 foreach (var k in mine)
                 {
-                    if (s == k) continue;
+                    if (s == null || s == k) continue;
                     // when the time is up, collisions come back only where the two are clear of each other
                     bool keepApart = !over || s.bounds.Intersects(k.bounds);
                     Physics.IgnoreCollision(k, s, keepApart);
@@ -390,10 +468,10 @@ namespace EjectionSeats
             foreach (var other in running)
             {
                 if (other == null || other == this || other.eva == null) continue;
-                other.eva.GetComponentsInChildren(false, tmpCols);
-                foreach (var theirs in tmpCols)
+                if ((other.transform.position - transform.position).sqrMagnitude > 100f) continue;   // checked again in a moment
+                foreach (var theirs in other.MyColliders())
                 {
-                    if (theirs == null || !theirs.enabled || theirs.isTrigger) continue;
+                    if (theirs == null) continue;
                     foreach (var c in mine) Physics.IgnoreCollision(c, theirs, true);
                 }
             }
@@ -402,7 +480,10 @@ namespace EjectionSeats
         void OnDestroy()
         {
             running.Remove(this);
+            GameEvents.OnCollisionIgnoreUpdate.Remove(CollisionsReset);
+            if (muted && body != null) body.detectCollisions = true;
             RemoveCutEvent();
+            if (chute != null) Destroy(chute.gameObject);   // the kerbal died or was unloaded under it
             ShowGear();
             if (poser != null) Destroy(poser);
             // never leave a kerbal without its controller
@@ -714,7 +795,6 @@ namespace EjectionSeats
             Vector3 startPos = CockpitAlive ? CockpitPoint(localStart) : transform.position;
             Quaternion startRot = CockpitAlive ? CockpitRot : transform.rotation;
             Place(startPos, startRot);
-            IgnoreVessel(true);
             runStart = Time.time;
 
             // A fresh EVA vessel can spend a few frames "on rails", where KSP positions it from its orbit
@@ -739,8 +819,7 @@ namespace EjectionSeats
             }
             if (eva == null) yield break;
             rb = eva.part.rb;
-            IgnoreVessel(true);
-            IgnoreOtherCrew();
+            IgnoreVessel(true, true);
 
             // render with the same interpolation as the cockpit, otherwise the two are drawn up to one
             // physics step apart (several metres at aircraft speeds)
@@ -820,8 +899,11 @@ namespace EjectionSeats
             Play(S.animSeated, 0f);
             Vector3 liftLocal = new Vector3(0f, 0.035f, 0.02f);
             float t = 0f;
-            while (t < Mathf.Max(S.sitDownTime, startDelay))
+            while (true)
             {
+                // reports in once settled, so everyone in the cockpit fires on the same step
+                bool open = t >= S.sitDownTime && (gate == null || gate.Open(this));
+                if (open && (gate != null ? Time.fixedTime - gate.OpenedAt : t - S.sitDownTime) >= startDelay - 0.001f) break;
                 // the cockpit was destroyed while waiting (e.g. hitting the ground): fire straight away
                 if (!CockpitAlive) { Log.Info("cockpit lost before the seat fired - firing now"); break; }
                 float dt = Time.fixedDeltaTime;
@@ -838,7 +920,7 @@ namespace EjectionSeats
                 seat.transform.localPosition = seatOffset - liftLocal * (1f - e);
                 HoldG();
                 Trace("sit");
-                if (S.debug && hasIvaPelvis && t >= 0.4f && t - dt < 0.4f && CockpitAlive)
+                if (S.debug && hasIvaPelvis && t >= 0.08f && t - dt < 0.08f && CockpitAlive)
                 {
                     foreach (Transform bt in eva.GetComponentsInChildren<Transform>(true))
                         if (bt.name == "bn_spA01")
@@ -873,7 +955,7 @@ namespace EjectionSeats
                 Track(p, r, cockpit.rb.GetPointVelocity(p) + dirW * v, cockpit.rb.angularVelocity, dt);
                 if (!plume && s > railLength * 0.55f) { fx.SetThrust(true); plume = true; }
                 HoldG();
-                Trace("rail s=" + s.ToString("F2") + "/" + railLength.ToString("F2"));
+                if (S.debug) Trace("rail s=" + s.ToString("F2") + "/" + railLength.ToString("F2"));
                 yield return new WaitForFixedUpdate();
             }
             if (!plume) { fx.SetThrust(true); plume = true; }
@@ -899,6 +981,7 @@ namespace EjectionSeats
             }
             fx.SetThrust(false);
             burning = false;
+            fuelLeft = 0f;   // a very short motor burns out on the rail and never reaches the loop above
 
             // ---- 4. coast: the drogue pitches the seat back gently ----
 
@@ -906,7 +989,7 @@ namespace EjectionSeats
             t = 0f;
             float restoreAt = S.restoreCollisionsAfter;
             float sinceStart = burn;
-            while (t < S.separationDelay)
+            while (t < (LowLevel() ? Mathf.Min(S.lowLevelSeparation, S.separationDelay) : S.separationDelay))
             {
                 float dt = Time.fixedDeltaTime;
                 t += dt; sinceStart += dt;
@@ -926,7 +1009,7 @@ namespace EjectionSeats
             Play(S.animFreefall, 0.3f);
 
             t = 0f;
-            while (t < chuteDelay)
+            while (t < (LowLevel() ? Mathf.Min(S.lowLevelChuteDelay, chuteDelay) : chuteDelay))
             {
                 float dt = Time.fixedDeltaTime;
                 t += dt; sinceStart += dt;
@@ -1099,9 +1182,7 @@ namespace EjectionSeats
             srb.velocity = vel - fwd * 2.5f - up * 1.2f;
             srb.angularVelocity = -right * 3.5f + UnityEngine.Random.insideUnitSphere * 0.8f;
             // the stand-in becomes a real EjectionSeat part (fuel, KSP aero, breaks up on hard impact)
-            var ignore = new List<Collider>(vesselColliders);
-            ignore.AddRange(eva.GetComponentsInChildren<Collider>(true));
-            SeatPartHandoff.Begin(seat, srb, eva, variant != null ? variant.id : "modern", fuelLeft, ignore);
+            SeatPartHandoff.Queue(seat, srb, eva, variant != null ? variant.id : "modern", fuelLeft);
 
             // kerbal kicks free of the seat (stays on our lighter kerbal drag until handover near the ground)
             rb.interpolation = origInterp;
@@ -1111,6 +1192,7 @@ namespace EjectionSeats
             Burst.Smoke(seat.transform.position, -fwd, 10, 0.2f, 1.5f, 0.8f, new Color(0.8f, 0.8f, 0.8f, 0.6f));
             Burst.Sound(S.canopySound, transform.position, 0.35f);
             standIns.Add(seat);
+            SeatsChanged();
             separatedAt = Time.time;
             GuardSeats();
             seat = null;
@@ -1122,8 +1204,8 @@ namespace EjectionSeats
             go.transform.rotation = Quaternion.LookRotation(transform.forward, transform.up);
             go.transform.position = transform.TransformPoint(S.chuteRiserPoint);
             chute = go.GetComponent<ChuteRig>();
-            chute.openTime = chuteOpenTime;
-            chute.semiFraction = S.chuteSemiFraction;
+            chute.openTime = lowLevel ? Mathf.Min(S.lowLevelOpenTime, chuteOpenTime) : chuteOpenTime;
+            chute.semiFraction = lowLevel ? Mathf.Min(0.2f, S.chuteSemiFraction) : S.chuteSemiFraction;
             chute.targetUp = transform.up;
             // risers anchor on the kerbal's EVA chute pack (fallback: jetpack, then chuteRiserPoint)
             Transform pack = eva.ChuteContainerTransform != null ? eva.ChuteContainerTransform
@@ -1178,6 +1260,27 @@ namespace EjectionSeats
         // right-click only: no keybind, so it can never clash with KSP's or another mod's keys
         void RequestCut() { if (Phase == "chute" && chute != null) cutRequested = true; }
 
+        /// <summary>
+        /// True once this has turned into a low-level ejection: the kerbal is below lowLevelHeight, or falling freely
+        /// from here would reach the ground before the normal delays and a lowLevelMargin are over. Then there is no time for the normal delays, so the seat lets go at once and
+        /// the parachute opens fast, like the low-altitude mode of real seats. Decided once and kept.
+        /// </summary>
+        bool LowLevel()
+        {
+            if (lowLevel || !lowLevelChute || eva == null || eva.vessel == null) return lowLevel;
+            Vessel v = eva.vessel;
+            float h = AGL(v);
+            float g = (float)FlightGlobals.getGeeForceAtPosition(transform.position).magnitude;
+            if (h < 0f || g < 0.01f) return false;
+            float up = (float)v.verticalSpeed;
+            float seconds = (up + Mathf.Sqrt(up * up + 2f * g * h)) / g;
+            float normally = S.separationDelay + chuteDelay + chuteOpenTime + S.lowLevelMargin;
+            if (h > S.lowLevelHeight && seconds > normally) return false;
+            lowLevel = true;
+            Log.Info("low-level ejection: " + h.ToString("F0") + " m up, ground in " + seconds.ToString("F1") + " s - opening the parachute early");
+            return true;
+        }
+
         static float AGL(Vessel v)
         {
             float a = -1f;
@@ -1224,14 +1327,32 @@ namespace EjectionSeats
     /// </summary>
     public class EjectionDirector : MonoBehaviour
     {
-        public static void Run(ModuleEjectionSeat module)
+        public static void Run(ModuleEjectionSeat module, List<ProtoCrewMember> who, bool everyone)
         {
             var go = new GameObject("EjectionSeat_Director");
             var d = go.AddComponent<EjectionDirector>();
-            d.StartCoroutine(d.Sequence(module));
+            d.StartCoroutine(d.Sequence(module, who, everyone));
         }
 
-        IEnumerator Sequence(ModuleEjectionSeat m)
+        /// <summary>Crew in the order their seats fire. "seat" keeps the order they were given in.</summary>
+        public static List<ProtoCrewMember> InOrder(IEnumerable<ProtoCrewMember> crew, EjectionPlan plan, string order)
+        {
+            var list = new List<ProtoCrewMember>(crew);
+            if (order != "front" && order != "rear") return list;
+            int cursor = 0;
+            var at = new Dictionary<ProtoCrewMember, float>();
+            foreach (var c in list) at[c] = Vector3.Dot(PoseFor(plan, c, ref cursor).pos, plan.vehicleFwd);
+            var given = new List<ProtoCrewMember>(list);
+            list.Sort((a, b) =>
+            {
+                float d = order == "front" ? at[b] - at[a] : at[a] - at[b];
+                // seats side by side keep their usual order
+                return Mathf.Abs(d) < 0.05f ? given.IndexOf(a) - given.IndexOf(b) : (d < 0f ? -1 : 1);
+            });
+            return list;
+        }
+
+        IEnumerator Sequence(ModuleEjectionSeat m, List<ProtoCrewMember> who, bool everyone)
         {
             EjectionSettings S = EjectionSettings.Get();
             Part part = m.part;
@@ -1240,7 +1361,9 @@ namespace EjectionSeats
             SeatVariant variant = SeatVariant.Get(m.seatVariant);
             var sw = System.Diagnostics.Stopwatch.StartNew();
             EjectionPlan plan = CockpitAnalyzer.Analyze(part, m.ejectPitch, m.ejectYaw, S);
-            foreach (var sp in plan.seats) sp.Capture(part.transform);   // pin to the cockpit before any waiting
+            var crew = InOrder(who, plan, m.ejectOrder);
+            bool alreadyOpen = m.CabinOpened;   // an earlier kerbal left on their own: the hole is there
+            plan.Capture(part.transform);   // pin to the cockpit before any waiting
             Log.Info("Ejecting from " + part.partInfo.title + ": " + plan.Summary());
 
             var vesselColliders = new List<Collider>();
@@ -1248,19 +1371,24 @@ namespace EjectionSeats
                 foreach (var c in p.GetComponentsInChildren<Collider>(true))
                     if (c != null && !c.isTrigger) vesselColliders.Add(c);
 
+            yield return null;
+            if (part == null || part.vessel == null) { Destroy(gameObject); yield break; }
+            plan.Refresh(part.transform);
+
             // ---- cabin: cut the IVA and build the world copy of the interior ----
             // Done first and on its own frame: it is the heaviest step, and while the hull is still whole nobody can
             // see that the interior copy appears a frame before the hole does.
-            try { m.ApplyCabinDamage(plan); }
+            try { if (!alreadyOpen) m.ApplyCabinDamage(plan); }
             catch (Exception e) { Log.Warn("Cabin damage failed: " + e.Message); }
             if (Log.DebugOn) Log.Dbg("perf: analyze+cabin " + sw.ElapsedMilliseconds + " ms");
             yield return null;
             if (part == null || part.vessel == null) { Destroy(gameObject); yield break; }
             sw.Reset(); sw.Start();
+            plan.Refresh(part.transform);   // the craft has flown on since the analysis
 
             // ---- canopy / hatch ----
             GameObject debris = null;
-            if (m.blowCanopy)
+            if (m.blowCanopy && !alreadyOpen)
             {
                 debris = BlowCanopy(part, plan, S, vesselColliders);
                 m.canopyGone = true;
@@ -1269,14 +1397,20 @@ namespace EjectionSeats
             // ---- seats ----
             // Every kerbal leaves the crew list straight away and waits strapped into their seat (so a cockpit
             // destroyed in the next moments can't take them with it); the seats then fire one after another.
-            var crew = new List<ProtoCrewMember>(part.protoModuleCrew);
+            var gate = new CanopyGate(part, debris, S.prepTime, m.ejectInterval < 0.01f);
+            // Putting a kerbal outside is slow (a new vessel each), so with time between the seats the crew follow at
+            // half that time instead of all on consecutive frames; they are still seated well before their turn.
+            float pause = Mathf.Min(0.1f, m.ejectInterval * 0.5f);
+            if (vessel.radarAltitude < 100.0) pause = 0f;   // no time to lose
             var ejected = new List<KerbalEVA>();
+            var firedSeats = new List<int>();
             int seatCursor = 0;
             for (int i = 0; i < crew.Count; i++)
             {
                 if (part == null || part.vessel == null) break;
                 ProtoCrewMember pcm = crew[i];
                 if (!part.protoModuleCrew.Contains(pcm)) continue;
+                int seatIndex = pcm.seatIdx;
                 SeatPose pose = PoseFor(plan, pcm, ref seatCursor);
                 // re-evaluate pose relative to current cockpit attitude
                 pose.Refresh(part.transform);   // back to *current* world space (plane has moved since analysis)
@@ -1296,10 +1430,9 @@ namespace EjectionSeats
                     ScreenMessages.PostScreenMessage("Ejection failed for " + pcm.name + "!", 4f, ScreenMessageStyle.UPPER_CENTER);
                     continue;
                 }
-                foreach (var other in ejected)
-                    if (other != null) IgnorePair(eva, other);
                 if (debris != null) IgnoreObject(eva, debris);
 
+                // (attached in the same frame, so nothing can leave the kerbal without collisions)
                 var seq = EjectionSequence.Attach(eva);
                 seq.eva = eva;
                 seq.cockpit = part;
@@ -1317,19 +1450,30 @@ namespace EjectionSeats
                 seq.vesselColliders = vesselColliders;
                 seq.hasIvaPelvis = hasIvaPelvis;
                 seq.ivaPelvisLocal = ivaPelvis;
-                seq.startDelay = S.sitDownTime + S.prepTime + ejected.Count * S.sequenceInterval;
+                seq.gate = gate;
+                seq.startDelay = m.ejectWait + ejected.Count * m.ejectInterval;
+                seq.lowLevelChute = m.lowLevelChute;
                 ejected.Add(eva);
-                yield return null;
+                firedSeats.Add(seatIndex);
+                Log.Dbg("seat " + seatIndex + " (" + pcm.name + ") fires " + seq.startDelay.ToString("F2") + " s after the canopy is clear");
+                if (pause > 0.02f && i < crew.Count - 1) yield return new WaitForSeconds(pause); else yield return null;
             }
-            if (m != null) { m.expended = ejected.Count > 0 || m.expended; m.ejectionInProgress = false; m.RefreshUI(); }
+            gate.Expect(ejected.Count);
+            if (m != null) m.EjectionDone(everyone, firedSeats);
 
             // ---- camera focus ----
             yield return new WaitForSeconds(0.2f);
+            for (int i = 0; i < 50 && ejected.Count > 0 && ejected[0] != null && !ejected[0].Ready; i++) yield return null;
             if (wasActive && ejected.Count > 0)
             {
-                if (S.focusEjectedKerbal)
+                // one kerbal leaving a craft that still has crew: stay with the craft
+                if (S.focusEjectedKerbal && (everyone || vessel == null || vessel.GetCrewCount() == 0))
                 {
-                    if (ejected[0] != null && FlightGlobals.ActiveVessel != ejected[0].vessel) FlightGlobals.ForceSetActiveVessel(ejected[0].vessel);
+                    if (ejected[0] != null && FlightGlobals.ActiveVessel != ejected[0].vessel)
+                    {
+                        FlightGlobals.ForceSetActiveVessel(ejected[0].vessel);
+                        FlightInputHandler.SetNeutralControls();
+                    }
                 }
                 else if (vessel != null && FlightGlobals.ActiveVessel != vessel)
                 {
@@ -1408,28 +1552,28 @@ namespace EjectionSeats
             }
             if (eva != null)
             {
-                // no collisions with the craft before the kerbal is pulled inside it: the sequence only takes
-                // over a frame later, and a physics step in between shoves the kerbal out and spins the craft
-                try
-                {
-                    var mine = eva.GetComponentsInChildren<Collider>(false);
-                    foreach (var p in part.vessel.parts)
-                        foreach (var vc in p.GetComponentsInChildren<Collider>(false))
-                            if (vc != null && !vc.isTrigger && vc.enabled)
-                                foreach (var kc in mine) if (kc != null && kc.enabled) Physics.IgnoreCollision(kc, vc, true);
-                }
-                catch (Exception e) { Log.Dbg("spawn collision ignore failed: " + e.Message); }
+                // For a second KSP pins a new kerbal to the airlock they left by (StartNonCollidePeriod), which would
+                // hold them beside the cockpit after the seat has fired. Its only other routine here switches the
+                // camera to each kerbal in turn; Sequence does that itself. (Destroying the airlock instead makes
+                // KSP's routine spin for the whole second and freezes the game.)
+                FlightEVA.fetch.StopAllCoroutines();
+                eva.StartCoroutine(SolidAgain(eva));
+                // no collisions before the kerbal is pulled inside the craft: the sequence only takes over a frame
+                // later, and a physics step in between shoves the kerbal out and spins the craft
+                var body = eva.GetComponent<Rigidbody>();
+                if (body != null) body.detectCollisions = false;   // the sequence turns it back on once they are out
                 eva.transform.position = pose.pos;
                 eva.transform.rotation = Quaternion.LookRotation(Vector3.ProjectOnPlane(pose.fwd, pose.ejectDir).normalized, pose.ejectDir);
             }
             return eva;
         }
 
-        static void IgnorePair(KerbalEVA a, KerbalEVA b)
+        /// <summary>KSP makes a new kerbal's colliders triggers for a second; this ends it, as KSP's routine would have.</summary>
+        static IEnumerator SolidAgain(KerbalEVA eva)
         {
-            foreach (var ca in a.GetComponentsInChildren<Collider>(true))
-                foreach (var cb in b.GetComponentsInChildren<Collider>(true))
-                    if (ca != null && cb != null) Physics.IgnoreCollision(ca, cb, true);
+            yield return new WaitForSeconds(1f);
+            if (eva == null || eva.characterColliders == null) yield break;
+            foreach (var c in eva.characterColliders) if (c != null) c.isTrigger = false;
         }
 
         static void IgnoreObject(KerbalEVA a, GameObject o)
@@ -1458,6 +1602,8 @@ namespace EjectionSeats
                 Burst.Smoke(centre, dir, 30, 0.6f, 6f, 2f, new Color(0.75f, 0.75f, 0.75f, 0.8f));
                 return null;
             }
+
+            CanopyLining.Apply(root);
 
             // collider + physics
             Bounds b = new Bounds(root.transform.position, Vector3.zero);
@@ -1488,8 +1634,11 @@ namespace EjectionSeats
         }
 
         /// <summary>Hides canopy renderers / cuts the hull. With a null root, it only cuts (used to restore state on reload).</summary>
-        public static void CutHull(Part part, EjectionPlan plan, EjectionSettings S, Transform debrisRoot)
+        /// <returns>Triangles cut out of the hull (separate canopy meshes not counted).</returns>
+        public static int CutHull(Part part, EjectionPlan plan, EjectionSettings S, Transform debrisRoot)
         {
+            int removed = 0;
+            bool cabin = part.FindModuleImplementing<ModuleCommand>() == null;   // wide opening: the far wall shows from inside
             var canopySet = new HashSet<MeshFilter>(plan.canopy);
             foreach (var mf in plan.canopy)
             {
@@ -1515,9 +1664,17 @@ namespace EjectionSeats
                 var r = mf.GetComponent<MeshRenderer>();
                 if (r == null || !r.enabled || !mf.gameObject.activeInHierarchy) continue;
                 if (InteriorReveal.IsDepthMask(r)) { r.enabled = false; continue; }
-                try { HullCutter.Cut(mf, plan.columns, S.subdivideEdge, debrisRoot); }
+                try
+                {
+                    int cut = HullCutter.Cut(mf, plan.columns, S.subdivideEdge, debrisRoot);
+                    removed += cut;
+                    if (cut > 0 && cabin) CanopyLining.Hull(mf, r, part);
+                }
                 catch (Exception e) { Log.Warn("cut failed on " + mf.name + ": " + e.Message); }
             }
+            if (removed == 0 && plan.canopy.Count == 0) Log.Warn("no hull was cut open on " + part.partInfo.title + " - the seats leave through a closed cockpit");
+            else Log.Dbg("hull cut: " + removed + " triangles, " + plan.canopy.Count + " canopy meshes");
+            return removed;
         }
     }
 }

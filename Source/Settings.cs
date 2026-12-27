@@ -23,20 +23,21 @@ namespace EjectionSeats
         public string[] weakCanopyWords = { "glass", "window", "windshield", "windscreen", "hatch", "door", "lid", "visor" };
         public string[] ignoreCanopyWords = { "flag", "decal", "light", "lamp", "emissive", "beacon" };
         public float cutMinFacing = 0.35f;         // only surfaces facing along/against the escape axis are cut (keeps side walls)
+        public float cabinMinFacing = 0.62f;       // the same for crew cabins: higher, so the roof goes and the walls stay
         public float interiorGlow = 0.3f;          // cabin "ambient" so the exposed interior isn't pitch black
         public float canopyDrag = 0.08f;           // CdA (m^2) of the jettisoned canopy - low so it sails away
         public float canopyMass = 0.08f;
         public float canopyTrailTime = 1.4f;       // jettison-motor burn / smoke trail duration
         public float canopyEjectSpeed = 14f;
-        public float canopyBackSpeed = 4f;
+        public float canopyBackSpeed = 6f;
         public float canopySpin = 3f;
         public bool preferVehicleUp = false;       // false: eject along the IVA seat's own up axis; true: also try the vehicle's "up"
         public float vehicleUpWeight = 0.35f;
 
         // --- sequence timing ---
-        public float prepTime = 0.3f;              // canopy gone -> first seat moves
-        public float sitDownTime = 0.45f;
-        public float sequenceInterval = 0.35f;     // stagger between seats
+        public float prepTime = 0.4f;              // longest wait for the canopy to get out of the way
+        public float sitDownTime = 0.1f;
+        public float sequenceInterval = 0.2f;      // time between seats (0 = everyone at once)
         public float railExtraLength = 0.8f;
         public float separationDelay = 0.9f;       // after burnout
         public float seatMaxRecline = 55f;         // deg from upright the airflow or chute may lean the kerbal back
@@ -71,6 +72,11 @@ namespace EjectionSeats
         public float chuteDescentRate = 7f;
         public float chuteMaxG = 12f;
         public float chuteMinDensity = 0.002f;
+        public float lowLevelHeight = 300f;         // m above ground: below this the fast parachute is always used
+        public float lowLevelMargin = 3f;           // s to spare: higher up, used if the normal delays plus this don't fit
+        public float lowLevelSeparation = 0.3f;     // s, burnout -> separation when low
+        public float lowLevelChuteDelay = 0.15f;    // s, separation -> parachute when low
+        public float lowLevelOpenTime = 1.5f;       // s, parachute opening time when low
         public Vector3 chuteRiserPoint = new Vector3(0f, 0.05f, -0.26f);  // behind the helmet, at the shoulders
         public float chuteSemiFraction = 0.45f;    // share of the open time spent semi-deployed (reefed), like stock chutes
 
@@ -147,6 +153,7 @@ namespace EjectionSeats
                 L(n, "weakCanopyWords", ref s.weakCanopyWords);
                 L(n, "ignoreCanopyWords", ref s.ignoreCanopyWords);
                 F(n, "cutMinFacing", ref s.cutMinFacing);
+                F(n, "cabinMinFacing", ref s.cabinMinFacing);
                 F(n, "interiorGlow", ref s.interiorGlow);
                 S(n, "chutePart", ref s.chutePart);
                 F(n, "handoverAltitude", ref s.handoverAltitude);
@@ -192,6 +199,11 @@ namespace EjectionSeats
                 F(n, "chuteDescentRate", ref s.chuteDescentRate);
                 F(n, "chuteMaxG", ref s.chuteMaxG);
                 F(n, "chuteMinDensity", ref s.chuteMinDensity);
+                F(n, "lowLevelHeight", ref s.lowLevelHeight);
+                F(n, "lowLevelMargin", ref s.lowLevelMargin);
+                F(n, "lowLevelSeparation", ref s.lowLevelSeparation);
+                F(n, "lowLevelChuteDelay", ref s.lowLevelChuteDelay);
+                F(n, "lowLevelOpenTime", ref s.lowLevelOpenTime);
                 V(n, "chuteRiserPoint", ref s.chuteRiserPoint);
 
                 S(n, "seatTheme", ref s.seatTheme);

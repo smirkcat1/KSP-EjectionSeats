@@ -561,7 +561,9 @@ namespace EjectionSeats
 
         Transform canopy, kerbal, attach;
         Vector3 attachLocal;
-        LineRenderer[] lines, risers;
+        Mesh lineMesh;                          // all lines and risers in one mesh: one object to draw instead of 18
+        Renderer lineRend;
+        readonly List<Vector3> lineVerts = new List<Vector3>();
         float t;
         bool collapsing;
         float collapseT;
@@ -586,30 +588,50 @@ namespace EjectionSeats
             if (attach != null && kerbal != null && (attach.position - kerbal.position).sqrMagnitude > 1f) attach = null;
             transform.SetParent(null, true);
 
-            Material lineMat = MatLib.Unlit(new Color(0.62f, 0.61f, 0.58f));
-            Material webMat = MatLib.Unlit(new Color(0.36f, 0.34f, 0.28f));
-            lines = new LineRenderer[lineCount];
-            for (int i = 0; i < lineCount; i++) lines[i] = NewLine("line" + i, 0.012f, lineMat);
-            risers = new[] { NewLine("riserL", 0.035f, webMat), NewLine("riserR", 0.035f, webMat) };
+            BuildLines();
             Apply(0.02f, 0.05f);
             Follow();
             UpdateLines();
         }
 
-        LineRenderer NewLine(string name, float width, Material m)
+        const float LineWidth = 0.012f, RiserWidth = 0.035f;
+
+        void BuildLines()
         {
-            var go = new GameObject(name);
+            var go = new GameObject("lines");
             go.transform.SetParent(transform, false);
-            var lr = go.AddComponent<LineRenderer>();
-            lr.useWorldSpace = true;
-            lr.positionCount = 2;
-            lr.startWidth = lr.endWidth = width;
-            lr.sharedMaterial = m;
-            lr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-            lr.receiveShadows = false;
-            lr.numCapVertices = 0;
-            return lr;
+            int n = lineCount + 2;
+            var a = new int[lineCount * 6]; var b = new int[12];
+            for (int i = 0; i < n; i++)
+            {
+                for (int k = 0; k < 4; k++) lineVerts.Add(Vector3.zero);
+                int[] to = i < lineCount ? a : b; int o = (i < lineCount ? i : i - lineCount) * 6, v = i * 4;
+                to[o] = v; to[o + 1] = v + 1; to[o + 2] = v + 2; to[o + 3] = v + 2; to[o + 4] = v + 1; to[o + 5] = v + 3;   // front towards the camera
+            }
+            lineMesh = new Mesh { name = "EjectionSeat_ChuteLines" };
+            lineMesh.MarkDynamic();
+            lineMesh.SetVertices(lineVerts);
+            lineMesh.subMeshCount = 2;
+            lineMesh.SetTriangles(a, 0); lineMesh.SetTriangles(b, 1);
+            lineMesh.bounds = new Bounds(Vector3.zero, Vector3.one * 40f);
+            go.AddComponent<MeshFilter>().sharedMesh = lineMesh;
+            var r = go.AddComponent<MeshRenderer>();
+            r.sharedMaterials = new[] { MatLib.Unlit(new Color(0.62f, 0.61f, 0.58f)), MatLib.Unlit(new Color(0.36f, 0.34f, 0.28f)) };
+            r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            r.receiveShadows = false;
+            lineRend = r;
         }
+
+        /// <summary>One line as a strip facing the camera (everything in the rig's own space).</summary>
+        void Line(int i, Vector3 a, Vector3 b, float width, Vector3 cam)
+        {
+            Vector3 side = Vector3.Cross(b - a, cam - a);
+            side = side.sqrMagnitude > 1e-10f ? side.normalized * (width * 0.5f) : Vector3.zero;
+            int v = i * 4;
+            lineVerts[v] = a - side; lineVerts[v + 1] = a + side; lineVerts[v + 2] = b - side; lineVerts[v + 3] = b + side;
+        }
+
+        void OnDestroy() { if (lineMesh != null) Destroy(lineMesh); }
 
         Vector3 AttachCenter
         {
@@ -646,32 +668,30 @@ namespace EjectionSeats
 
         void UpdateLines()
         {
-            if (lines == null) return;
+            if (lineRend == null) return;
             Camera cam = FlightCamera.fetch != null && FlightCamera.fetch.mainCamera != null ? FlightCamera.fetch.mainCamera : Camera.main;
             bool far = cam != null && (cam.transform.position - transform.position).sqrMagnitude > LinesDrawDistance * LinesDrawDistance;
             if (far != linesHidden)
             {
                 linesHidden = far;
-                foreach (var l in lines) if (l != null) l.enabled = !far;
-                foreach (var l in risers) if (l != null) l.enabled = !far;
+                lineRend.enabled = !far;
             }
             if (far) return;
-            Vector3 c = AttachCenter;
-            Vector3 right = kerbal != null ? kerbal.right : transform.right;
-            Vector3 bL = c - right * attachSpread, bR = c + right * attachSpread;
-            Vector3 tL = transform.TransformPoint(new Vector3(-LinkSpread, 0f, 0f));
-            Vector3 tR = transform.TransformPoint(new Vector3(LinkSpread, 0f, 0f));
-            risers[0].SetPosition(0, bL); risers[0].SetPosition(1, tL);
-            risers[1].SetPosition(0, bR); risers[1].SetPosition(1, tR);
-            int n = lines.Length;
-            for (int i = 0; i < n; i++)
+            Transform me = transform;
+            Vector3 eye = cam != null ? me.InverseTransformPoint(cam.transform.position) : Vector3.back * 10f;
+            Vector3 c = me.InverseTransformPoint(AttachCenter);
+            Vector3 right = me.InverseTransformDirection(kerbal != null ? kerbal.right : me.right) * attachSpread;
+            Vector3 tL = new Vector3(-LinkSpread, 0f, 0f), tR = new Vector3(LinkSpread, 0f, 0f);
+            Matrix4x4 hemToMe = me.worldToLocalMatrix * canopy.localToWorldMatrix;
+            for (int i = 0; i < lineCount; i++)
             {
-                float a = (i + 0.5f) / n * Mathf.PI * 2f;
+                float a = (i + 0.5f) / lineCount * Mathf.PI * 2f;
                 float x = Mathf.Cos(a);
-                Vector3 hem = canopy.TransformPoint(new Vector3(x * hemRadius, 0f, Mathf.Sin(a) * hemRadius));
-                lines[i].SetPosition(0, hem);
-                lines[i].SetPosition(1, x < 0f ? tL : tR);
+                Line(i, hemToMe.MultiplyPoint3x4(new Vector3(x * hemRadius, 0f, Mathf.Sin(a) * hemRadius)), x < 0f ? tL : tR, LineWidth, eye);
             }
+            Line(lineCount, c - right, tL, RiserWidth, eye);
+            Line(lineCount + 1, c + right, tR, RiserWidth, eye);
+            lineMesh.SetVertices(lineVerts);
         }
 
         void Apply(float sx, float sy)
@@ -704,6 +724,7 @@ namespace EjectionSeats
         void LateUpdate()
         {
             if (canopy == null) return;
+            if (kerbal == null && !collapsing) { Destroy(gameObject); return; }   // the kerbal is gone (died, unloaded)
             float dt = Time.deltaTime;
             Quaternion want = Quaternion.FromToRotation(Vector3.up, targetUp.normalized);
             if (!init) { smoothedRot = want; init = true; }
