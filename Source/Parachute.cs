@@ -283,6 +283,92 @@ namespace EjectionSeats
             return string.Join("/", parts.ToArray());
         }
 
+        class Piece { public Vector3 min, max; public Vector3 Centre { get { return (min + max) * 0.5f; } } public float Radius; }
+
+        /// <summary>
+        /// Some parachute parts open a cluster (ReStock's Mk16-XL, RealChute's triple chute). One kerbal gets one canopy:
+        /// if the mesh holds two to four separate canopies of about the same size side by side, everything that does not
+        /// belong to the first is dropped. Returns how many there were (1 = left as it is).
+        /// </summary>
+        static int KeepOneCanopy(List<Vector3> V, List<Vector3> N, List<Vector2> UV, List<int> owner, List<List<int>> subs, Vector3 root)
+        {
+            Bounds all = new Bounds(V[0], Vector3.zero);
+            foreach (var p in V) all.Encapsulate(p);
+            float cell = Mathf.Max(1e-5f, all.size.magnitude * 5e-4f);
+
+            // connected pieces, with vertices at the same place counted as one - but only within one renderer: the open
+            // canopies of a cluster touch each other
+            var parent = new int[V.Count];
+            var seen = new Dictionary<Vector4, int>();
+            for (int i = 0; i < V.Count; i++)
+            {
+                parent[i] = i;
+                var key = new Vector4(Mathf.Round(V[i].x / cell), Mathf.Round(V[i].y / cell), Mathf.Round(V[i].z / cell), owner[i]);
+                int first;
+                if (seen.TryGetValue(key, out first)) parent[i] = first; else seen[key] = i;
+            }
+            foreach (var s in subs)
+                for (int i = 0; i + 2 < s.Count; i += 3)
+                {
+                    int a = Root(parent, s[i]);
+                    parent[Root(parent, s[i + 1])] = a;
+                    parent[Root(parent, s[i + 2])] = a;
+                }
+            var pieces = new Dictionary<int, Piece>();
+            for (int i = 0; i < V.Count; i++)
+            {
+                int id = Root(parent, i); Piece pc;
+                if (!pieces.TryGetValue(id, out pc)) pieces[id] = pc = new Piece { min = V[i], max = V[i] };
+                pc.min = Vector3.Min(pc.min, V[i]); pc.max = Vector3.Max(pc.max, V[i]);
+            }
+            var sorted = new List<Piece>(pieces.Values);
+            foreach (var p in sorted) p.Radius = (p.max - p.min).magnitude * 0.5f;
+            sorted.Sort((a, b) => b.Radius.CompareTo(a.Radius));
+
+            // the canopies: the largest pieces that stand clear of each other (a vent ring or cap lies within its canopy)
+            // side by side means across the way they open: stock canopies have rings stacked above one another
+            Vector3 mean = Vector3.zero;
+            foreach (var v in V) mean += v;
+            Vector3 along = (mean / V.Count - root).normalized;
+            var canopies = new List<Piece>();
+            foreach (var p in sorted)
+            {
+                if (p.Radius < sorted[0].Radius * 0.7f) break;
+                if (canopies.TrueForAll(q => Vector3.ProjectOnPlane(q.Centre - p.Centre, along).magnitude > 0.8f * q.Radius)) canopies.Add(p);
+            }
+            if (canopies.Count < 2 || canopies.Count > 4) return 1;   // one canopy, or one made of loose panels
+
+            var mine = new HashSet<int>();
+            foreach (var kv in pieces)
+            {
+                Piece best = null; float bd = float.MaxValue;
+                foreach (var q in canopies) { float d = (q.Centre - kv.Value.Centre).sqrMagnitude; if (d < bd) { bd = d; best = q; } }
+                if (best == canopies[0]) mine.Add(kv.Key);
+            }
+            var map = new int[V.Count]; int n = 0;
+            for (int i = 0; i < V.Count; i++)
+            {
+                map[i] = -1;
+                if (!mine.Contains(Root(parent, i))) continue;
+                V[n] = V[i]; N[n] = N[i]; UV[n] = UV[i]; map[i] = n++;
+            }
+            V.RemoveRange(n, V.Count - n); N.RemoveRange(n, N.Count - n); UV.RemoveRange(n, UV.Count - n);
+            foreach (var s in subs)
+            {
+                int k = 0;
+                for (int i = 0; i + 2 < s.Count; i += 3)
+                    if (map[s[i]] >= 0) { s[k] = map[s[i]]; s[k + 1] = map[s[i + 1]]; s[k + 2] = map[s[i + 2]]; k += 3; }
+                s.RemoveRange(k, s.Count - k);
+            }
+            return canopies.Count;
+        }
+
+        static int Root(int[] parent, int i)
+        {
+            while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+            return i;
+        }
+
         /// <summary>Bakes the fully-deployed canopy of any parachute part (prefab or live instance).</summary>
         static StockCanopy GetCanopy(string key, Transform partRoot, ChuteSpec mp)
         {
@@ -329,6 +415,8 @@ namespace EjectionSeats
                 Matrix4x4 toRoot = copy.transform.worldToLocalMatrix;
 
                 var V = new List<Vector3>(); var N = new List<Vector3>(); var UV = new List<Vector2>();
+                var owner = new List<int>();   // which renderer each vertex came from
+                int rendererNo = 0;
                 var subs = new List<List<int>>(); var mats = new List<Material>();
                 foreach (Renderer r in CanopyRenderers(copy, can))
                 {
@@ -356,6 +444,8 @@ namespace EjectionSeats
                                 " verts, centre " + rb.center.ToString("F2") + " size " + rb.size.ToString("F2") + " lossy " + r.transform.lossyScale.ToString("F2"));
                     }
                     int baseIdx = V.Count;
+                    rendererNo++;
+                    for (int i = 0; i < mv.Length; i++) owner.Add(rendererNo);
                     for (int i = 0; i < mv.Length; i++)
                     {
                         V.Add(mtx.MultiplyPoint3x4(mv[i]));
@@ -374,6 +464,9 @@ namespace EjectionSeats
                     }
                 }
                 if (V.Count == 0) { cache[partName] = null; return null; }
+
+                int cluster = KeepOneCanopy(V, N, UV, owner, subs, toRoot.MultiplyPoint3x4(can.position));
+                if (cluster > 1) Log.Dbg("parachute '" + partName + "': a cluster of " + cluster + " canopies - using one of them");
 
                 // Turn the canopy upright first. Not every model opens along the part's up axis: ReStock's radial
                 // chute deploys along -Z, which measured side-on came out as a flat, tiny canopy on long lines. The

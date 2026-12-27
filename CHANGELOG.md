@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.1
+
+Fixed
+
+* The K-36D and KM-1 seats gave a kerbal three parachutes at once with ReStock installed, because its Mk16-XL opens a
+  cluster of three. A kerbal now always gets a single canopy.
+
 ## 1.4.0
 
 New
